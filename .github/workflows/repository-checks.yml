@@ -60,6 +60,10 @@ jobs:
     # dprc/info command on a CPU-only runner.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        xtbloom-track: [stable, main]
     steps:
       - name: Check out the reviewed plugin source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -86,15 +90,26 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: jinzhezenggroup/xtbloom
-          # The reviewed xTBloom pin is retained by the dependency manifest,
-          # but is not currently advertised by a public remote ref.  This
-          # compile-only smoke therefore uses the current public revision and
-          # enables CMake's explicit unpinned diagnostic mode below.
-          ref: 5bc0c046e5fcc748e80c027f25c35214f363bd46
+          ref: main
           path: xtbloom
           # xTBloom resolves its product version from Git tags during CMake
           # configuration, so a shallow checkout is not sufficient here.
           fetch-depth: 0
+
+      - name: Select xTBloom release or development source
+        env:
+          XTBLOOM_TRACK: ${{ matrix.xtbloom-track }}
+        run: |
+          if [ "$XTBLOOM_TRACK" = stable ]; then
+            tag="$(git -C xtbloom tag --list 'v*' --sort=-version:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !seen {print; seen=1}')"
+            test -n "$tag"
+            git -C xtbloom checkout --detach "$tag"
+          fi
+          # Reject any source predating the CUDA descriptor fix.
+          git -C xtbloom merge-base --is-ancestor 9881f3ef1c63364cecfc3c1226101b96fc38fd96 HEAD
+          revision="$(git -C xtbloom rev-parse HEAD)"
+          echo "DPRC_XTBLOOM_REVISION=$revision" >> "$GITHUB_ENV"
+          echo "Selected xTBloom $XTBLOOM_TRACK: $revision"
 
       - name: Generate the xTBloom public version header
         run: |
@@ -136,7 +151,7 @@ jobs:
             -DLAMMPS_SOURCE_DIR="$GITHUB_WORKSPACE/lammps/src" \
             -DXTBLOOM_SOURCE_DIR="$GITHUB_WORKSPACE/xtbloom" \
             -DXTBLOOM_GENERATED_INCLUDE_DIR="$GITHUB_WORKSPACE/xtbloom-build/generated/include" \
-            -DDPRC_ALLOW_UNPINNED_DEPENDENCIES=ON \
+            -DDPRC_EXPECTED_XTBLOOM_REVISION="$DPRC_XTBLOOM_REVISION" \
             -DDPRC_LAMMPS_EXECUTABLE="$GITHUB_WORKSPACE/lammps-build/lmp" \
             -DDPRC_BUILD_TESTING=ON \
             -DDPRC_REQUIRE_XTBLOOM_LIBRARY=OFF
@@ -159,4 +174,4 @@ jobs:
           OMPI_MCA_rmaps_base_oversubscribe: '1'
         run: |
           ctest --test-dir dprc-build --output-on-failure --no-tests=error \
-            -R '^(dprc\.|xtb\.|lammps\.plugin\.)'
+            -R '^(dprc\.|xtb\.|xtbloom\.|lammps\.plugin\.)'
