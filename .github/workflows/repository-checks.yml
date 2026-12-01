@@ -76,7 +76,7 @@ jobs:
       - name: Install the CPU build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --yes ninja-build libopenmpi-dev openmpi-bin libopenblas-dev liblapacke-dev
+          sudo apt-get install --yes ninja-build libopenmpi-dev openmpi-bin
 
       - name: Check out the pinned LAMMPS host
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -111,6 +111,17 @@ jobs:
           echo "DPRC_XTBLOOM_REVISION=$revision" >> "$GITHUB_ENV"
           echo "Selected xTBloom $XTBLOOM_TRACK: $revision"
 
+      - name: Install the reviewed xTBloom CPU math provider
+        run: |
+          # The runner's OpenBLAS lacks the worker-local thread control that
+          # xTBloom requires. Use the selected checkout's reviewed LP64 wheel.
+          manifest=xtbloom/cmake/3rdparty/scipy_openblas32_manifest.json
+          version="$(jq -er '.dependency.version' "$manifest")"
+          python -m pip install --only-binary=:all: --no-deps "scipy-openblas32==$version"
+          provider="$(python xtbloom/python/ci/resolve-openblas-wheel.py --manifest "$manifest" | jq -er '.provider_path')"
+          test -f "$provider"
+          echo "DPRC_XTBLOOM_CPU_LINALG_LIBRARY=$provider" >> "$GITHUB_ENV"
+
       - name: Configure the xTBloom CPU shared library
         run: |
           cmake -S xtbloom -B xtbloom-build -G Ninja \
@@ -119,6 +130,7 @@ jobs:
             -DXTBLOOM_ENABLE_TORCH_EXT=OFF \
             -DXTBLOOM_BUILD_TESTS=OFF \
             -DXTBLOOM_BUILD_WEB_DEMO=OFF \
+            -DXTBLOOM_CPU_LINALG_LIBRARY="$DPRC_XTBLOOM_CPU_LINALG_LIBRARY" \
             -DBUILD_SHARED_LIBS=ON
 
       - name: Build the selected xTBloom library
@@ -130,6 +142,8 @@ jobs:
           echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/xtbloom-build:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
       - name: Configure a minimal MPI LAMMPS executable
+        # The linked plugin needs host C++ symbols, not just the loader API.
+        # Resolve them from the matching shared LAMMPS library.
         run: |
           cmake -S lammps/cmake -B lammps-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -141,7 +155,7 @@ jobs:
             -DMPI_CXX_COMPILER=mpicxx \
             -DBUILD_MPI=ON \
             -DBUILD_OMP=OFF \
-            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_SHARED_LIBS=ON \
             -DLAMMPS_SIZES=smallbig \
             -DPKG_PLUGIN=ON \
             -DPKG_KSPACE=ON \
