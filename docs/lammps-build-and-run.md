@@ -18,7 +18,12 @@ git clone https://github.com/lammps/lammps.git
 git -C lammps checkout 7bd373ebc61a8028be955e6be862d5a091fd59c5
 
 git clone https://github.com/jinzhezenggroup/xtbloom.git
-git -C xtbloom checkout 3c474e1c1b639098f72ae7523472bd5f65ad3ab5
+# Choose the newest published stable release (not a prerelease or main).
+# Check https://pypi.org/project/xtbloom/ or the upstream release page.
+# v0.2.3 is the current baseline; substitute the latest stable tag if newer.
+export DPRC_XTBLOOM_TAG=v0.2.3
+git -C xtbloom checkout --detach "$DPRC_XTBLOOM_TAG"
+export DPRC_XTBLOOM_REVISION="$(git -C xtbloom rev-parse HEAD)"
 
 git clone https://github.com/jinzhezenggroup/lammps-dprc.git
 ```
@@ -40,10 +45,25 @@ that API has been published and reviewed. A dirty local API implementation is
 suitable for development tests, not a public reproducibility or performance
 claim.
 
-Verify the required public pins:
+Use the latest published stable xTBloom release for new installations. The
+repository default is v0.2.3 (`2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3`), which includes
+[xTBloom #487](https://github.com/jinzhezenggroup/xtbloom/pull/487), fixing CUDA
+kernel descriptor references on GPUs without pageable host-memory access.
+Do not use the older `3c474e1` pin for new GPU deployments.
+
+For a newer stable release, record its exact Git SHA as above and build the
+headers, generated version header and shared library from that same clean
+checkout. The explicit SHA selects the dependency without disabling LAMMPS,
+parameter-file, or runtime library checks. A new release still needs to pass
+integration tests; do not treat a successful build as GPU qualification.
+For a reproducible benchmark, use the exact previously qualified release,
+source SHA and library digest rather than a moving tag or branch.
+
+Verify the required dependency identities:
 
 ```bash
-python3 lammps-dprc/tools/check_dependency_pins.py --required-only
+python3 lammps-dprc/tools/check_dependency_pins.py --required-only \
+  --xtbloom-revision "$DPRC_XTBLOOM_REVISION"
 ```
 
 ## 2. Select one toolchain
@@ -260,6 +280,7 @@ cmake -S lammps-dprc -B lammps-dprc/build/cuda -G Ninja \
   -DMPI_CXX_COMPILER="$DPRC_MPI_CXX" \
   -DLAMMPS_SOURCE_DIR="$DPRC_WORKSPACE/lammps/src" \
   -DXTBLOOM_SOURCE_DIR="$DPRC_WORKSPACE/xtbloom" \
+  -DDPRC_EXPECTED_XTBLOOM_REVISION="$DPRC_XTBLOOM_REVISION" \
   -DXTBLOOM_GENERATED_INCLUDE_DIR="$DPRC_WORKSPACE/xtbloom/build/lammps-dprc-cuda/generated/include" \
   -DDPRC_XTBLOOM_LIBRARY="$DPRC_XTBLOOM_LIBRARY" \
   -DDPRC_EXPECTED_XTBLOOM_LIBRARY_SHA256="$DPRC_XTBLOOM_SHA256" \
@@ -288,7 +309,8 @@ cmake -S lammps-dprc -B lammps-dprc/build/cuda -G Ninja \
 
 cmake --build lammps-dprc/build/cuda --parallel
 ctest --test-dir lammps-dprc/build/cuda --output-on-failure
-python3 lammps-dprc/tools/check_dependency_pins.py --required-only
+python3 lammps-dprc/tools/check_dependency_pins.py --required-only \
+  --xtbloom-revision "$DPRC_XTBLOOM_REVISION"
 ```
 
 When `DPRC_LAMMPS_EXECUTABLE` is supplied, configuration fingerprints the
