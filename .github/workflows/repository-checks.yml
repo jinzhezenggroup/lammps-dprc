@@ -142,14 +142,14 @@ jobs:
           echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/xtbloom-build:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
       - name: Configure a minimal MPI LAMMPS executable
-        # The linked plugin needs host C++ symbols, not just the loader API.
-        # Resolve them from the matching shared LAMMPS library.
+        # Match the CPU plugin's C++17 ABI. With GCC 13 and C++20 LAMMPS
+        # uses std::format in place of bundled fmt, changing Error symbols.
         run: |
           cmake -S lammps/cmake -B lammps-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=mpicc \
             -DCMAKE_CXX_COMPILER=mpicxx \
-            -DCMAKE_CXX_STANDARD=20 \
+            -DCMAKE_CXX_STANDARD=17 \
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DMPI_C_COMPILER=mpicc \
             -DMPI_CXX_COMPILER=mpicxx \
