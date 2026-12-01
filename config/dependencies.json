@@ -52,7 +52,7 @@
       "name": "xtbloom",
       "path": "../xtbloom",
       "upstream": "https://github.com/jinzhezenggroup/xtbloom",
-      "revision": "3c474e1c1b639098f72ae7523472bd5f65ad3ab5",
+      "revision": "2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3",
       "license": "GPL-3.0-or-later WITH project CUDA/MKL additional permission",
       "classification": "public C ABI header and runtime-provided shared library",
       "required": true,
