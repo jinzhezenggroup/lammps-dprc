@@ -55,9 +55,9 @@ jobs:
           python tests/unqualified_dpa4c_generator_test.py
 
   lammps-cpu-smoke:
-    # This is an integration smoke test, not a performance or scientific
-    # qualification job.  It exercises the real LAMMPS plugin loader and the
-    # dprc/info command on a CPU-only runner.
+    # CPU-only integration smoke, not scientific or GPU qualification. Build
+    # and link the selected xTBloom library and exercise the public C ABI,
+    # plan executor, MPI broker, and real LAMMPS plugin loader.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -76,7 +76,7 @@ jobs:
       - name: Install the CPU build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --yes ninja-build libopenmpi-dev openmpi-bin libopenblas-dev
+          sudo apt-get install --yes ninja-build libopenmpi-dev openmpi-bin libopenblas-dev liblapacke-dev
 
       - name: Check out the pinned LAMMPS host
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -86,7 +86,7 @@ jobs:
           path: lammps
           fetch-depth: 1
 
-      - name: Check out the public xTBloom headers
+      - name: Check out the public xTBloom source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: jinzhezenggroup/xtbloom
@@ -111,14 +111,23 @@ jobs:
           echo "DPRC_XTBLOOM_REVISION=$revision" >> "$GITHUB_ENV"
           echo "Selected xTBloom $XTBLOOM_TRACK: $revision"
 
-      - name: Generate the xTBloom public version header
+      - name: Configure the xTBloom CPU shared library
         run: |
           cmake -S xtbloom -B xtbloom-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DXTBLOOM_ENABLE_CUDA=OFF \
             -DXTBLOOM_ENABLE_TORCH_EXT=OFF \
             -DXTBLOOM_BUILD_TESTS=OFF \
-            -DXTBLOOM_BUILD_WEB_DEMO=OFF
+            -DXTBLOOM_BUILD_WEB_DEMO=OFF \
+            -DBUILD_SHARED_LIBS=ON
+
+      - name: Build the selected xTBloom library
+        run: |
+          cmake --build xtbloom-build --target xtbloom --parallel 2
+          library="$GITHUB_WORKSPACE/xtbloom-build/libxtbloom.so"
+          test -f "$library"
+          echo "DPRC_XTBLOOM_SHA256=$(sha256sum "$library" | awk '{print $1}')" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/xtbloom-build:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
       - name: Configure a minimal MPI LAMMPS executable
         run: |
@@ -154,7 +163,10 @@ jobs:
             -DDPRC_EXPECTED_XTBLOOM_REVISION="$DPRC_XTBLOOM_REVISION" \
             -DDPRC_LAMMPS_EXECUTABLE="$GITHUB_WORKSPACE/lammps-build/lmp" \
             -DDPRC_BUILD_TESTING=ON \
-            -DDPRC_REQUIRE_XTBLOOM_LIBRARY=OFF
+            -DDPRC_XTBLOOM_LIBRARY="$GITHUB_WORKSPACE/xtbloom-build/libxtbloom.so" \
+            -DDPRC_EXPECTED_XTBLOOM_LIBRARY_SHA256="$DPRC_XTBLOOM_SHA256" \
+            -DDPRC_XTBLOOM_BACKEND=CPU \
+            -DDPRC_REQUIRE_XTBLOOM_LIBRARY=ON
 
       - name: Build the plugin
         run: cmake --build dprc-build --parallel 2
