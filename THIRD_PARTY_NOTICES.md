@@ -53,7 +53,11 @@ build tree. Those bytes and their distribution boundary are recorded below.
 ## xTBloom
 
 - Upstream: <https://github.com/jinzhezenggroup/xtbloom>
-- Initial reviewed revision: `3c474e1c1b639098f72ae7523472bd5f65ad3ab5`
+- Initial reviewed revision (historical): `3c474e1c1b639098f72ae7523472bd5f65ad3ab5`
+- Default release source baseline: v0.2.3 (`2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3`);
+  new installations should select the latest published stable release and
+  record its exact source SHA and matching library digest. This baseline
+  update is not a new scientific or GPU qualification result.
 - License: `GPL-3.0-or-later`, with its separately scoped CUDA/MKL additional
   permission
 - Classification: public C ABI header at build time and an explicitly selected,

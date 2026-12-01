@@ -55,11 +55,15 @@ jobs:
           python tests/unqualified_dpa4c_generator_test.py
 
   lammps-cpu-smoke:
-    # This is an integration smoke test, not a performance or scientific
-    # qualification job.  It exercises the real LAMMPS plugin loader and the
-    # dprc/info command on a CPU-only runner.
+    # CPU-only integration smoke, not scientific or GPU qualification. Build
+    # and link the selected xTBloom library and exercise the public C ABI,
+    # plan executor, MPI broker, and real LAMMPS plugin loader.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        xtbloom-track: [stable, main]
     steps:
       - name: Check out the reviewed plugin source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -72,7 +76,7 @@ jobs:
       - name: Install the CPU build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install --yes ninja-build libopenmpi-dev openmpi-bin libopenblas-dev
+          sudo apt-get install --yes ninja-build libopenmpi-dev openmpi-bin
 
       - name: Check out the pinned LAMMPS host
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -82,42 +86,76 @@ jobs:
           path: lammps
           fetch-depth: 1
 
-      - name: Check out the public xTBloom headers
+      - name: Check out the public xTBloom source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: jinzhezenggroup/xtbloom
-          # The reviewed xTBloom pin is retained by the dependency manifest,
-          # but is not currently advertised by a public remote ref.  This
-          # compile-only smoke therefore uses the current public revision and
-          # enables CMake's explicit unpinned diagnostic mode below.
-          ref: 5bc0c046e5fcc748e80c027f25c35214f363bd46
+          ref: main
           path: xtbloom
           # xTBloom resolves its product version from Git tags during CMake
           # configuration, so a shallow checkout is not sufficient here.
           fetch-depth: 0
 
-      - name: Generate the xTBloom public version header
+      - name: Select xTBloom release or development source
+        env:
+          XTBLOOM_TRACK: ${{ matrix.xtbloom-track }}
+        run: |
+          if [ "$XTBLOOM_TRACK" = stable ]; then
+            tag="$(git -C xtbloom tag --list 'v*' --sort=-version:refname | awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ && !seen {print; seen=1}')"
+            test -n "$tag"
+            git -C xtbloom checkout --detach "$tag"
+          fi
+          # Reject any source predating the CUDA descriptor fix.
+          git -C xtbloom merge-base --is-ancestor 9881f3ef1c63364cecfc3c1226101b96fc38fd96 HEAD
+          revision="$(git -C xtbloom rev-parse HEAD)"
+          echo "DPRC_XTBLOOM_REVISION=$revision" >> "$GITHUB_ENV"
+          echo "Selected xTBloom $XTBLOOM_TRACK: $revision"
+
+      - name: Install the reviewed xTBloom CPU math provider
+        run: |
+          # The runner's OpenBLAS lacks the worker-local thread control that
+          # xTBloom requires. Use the selected checkout's reviewed LP64 wheel.
+          manifest=xtbloom/cmake/3rdparty/scipy_openblas32_manifest.json
+          version="$(jq -er '.dependency.version' "$manifest")"
+          python -m pip install --only-binary=:all: --no-deps "scipy-openblas32==$version"
+          provider="$(python xtbloom/python/ci/resolve-openblas-wheel.py --manifest "$manifest" | jq -er '.provider_path')"
+          test -f "$provider"
+          echo "DPRC_XTBLOOM_CPU_LINALG_LIBRARY=$provider" >> "$GITHUB_ENV"
+
+      - name: Configure the xTBloom CPU shared library
         run: |
           cmake -S xtbloom -B xtbloom-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DXTBLOOM_ENABLE_CUDA=OFF \
             -DXTBLOOM_ENABLE_TORCH_EXT=OFF \
             -DXTBLOOM_BUILD_TESTS=OFF \
-            -DXTBLOOM_BUILD_WEB_DEMO=OFF
+            -DXTBLOOM_BUILD_WEB_DEMO=OFF \
+            -DXTBLOOM_CPU_LINALG_LIBRARY="$DPRC_XTBLOOM_CPU_LINALG_LIBRARY" \
+            -DBUILD_SHARED_LIBS=ON
+
+      - name: Build the selected xTBloom library
+        run: |
+          cmake --build xtbloom-build --target xtbloom --parallel 2
+          library="$GITHUB_WORKSPACE/xtbloom-build/libxtbloom.so"
+          test -f "$library"
+          echo "DPRC_XTBLOOM_SHA256=$(sha256sum "$library" | awk '{print $1}')" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/xtbloom-build:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
 
       - name: Configure a minimal MPI LAMMPS executable
+        # Match the CPU plugin's C++17 ABI. With GCC 13 and C++20 LAMMPS
+        # uses std::format in place of bundled fmt, changing Error symbols.
         run: |
           cmake -S lammps/cmake -B lammps-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER=mpicc \
             -DCMAKE_CXX_COMPILER=mpicxx \
-            -DCMAKE_CXX_STANDARD=20 \
+            -DCMAKE_CXX_STANDARD=17 \
             -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
             -DMPI_C_COMPILER=mpicc \
             -DMPI_CXX_COMPILER=mpicxx \
             -DBUILD_MPI=ON \
             -DBUILD_OMP=OFF \
-            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_SHARED_LIBS=ON \
             -DLAMMPS_SIZES=smallbig \
             -DPKG_PLUGIN=ON \
             -DPKG_KSPACE=ON \
@@ -136,10 +174,13 @@ jobs:
             -DLAMMPS_SOURCE_DIR="$GITHUB_WORKSPACE/lammps/src" \
             -DXTBLOOM_SOURCE_DIR="$GITHUB_WORKSPACE/xtbloom" \
             -DXTBLOOM_GENERATED_INCLUDE_DIR="$GITHUB_WORKSPACE/xtbloom-build/generated/include" \
-            -DDPRC_ALLOW_UNPINNED_DEPENDENCIES=ON \
+            -DDPRC_EXPECTED_XTBLOOM_REVISION="$DPRC_XTBLOOM_REVISION" \
             -DDPRC_LAMMPS_EXECUTABLE="$GITHUB_WORKSPACE/lammps-build/lmp" \
             -DDPRC_BUILD_TESTING=ON \
-            -DDPRC_REQUIRE_XTBLOOM_LIBRARY=OFF
+            -DDPRC_XTBLOOM_LIBRARY="$GITHUB_WORKSPACE/xtbloom-build/libxtbloom.so" \
+            -DDPRC_EXPECTED_XTBLOOM_LIBRARY_SHA256="$DPRC_XTBLOOM_SHA256" \
+            -DDPRC_XTBLOOM_BACKEND=CPU \
+            -DDPRC_REQUIRE_XTBLOOM_LIBRARY=ON
 
       - name: Build the plugin
         run: cmake --build dprc-build --parallel 2
@@ -159,4 +200,4 @@ jobs:
           OMPI_MCA_rmaps_base_oversubscribe: '1'
         run: |
           ctest --test-dir dprc-build --output-on-failure --no-tests=error \
-            -R '^(dprc\.|xtb\.|lammps\.plugin\.)'
+            -R '^(dprc\.|xtb\.|xtbloom\.|lammps\.plugin\.)'

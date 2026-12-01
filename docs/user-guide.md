@@ -23,7 +23,9 @@ Build all components with compatible compilers, MPI, LAMMPS integer sizes, and
 CUDA runtime libraries:
 
 - the pinned LAMMPS source and a Kokkos/CUDA-enabled `lmp` executable;
-- the pinned xTBloom source and an explicitly selected shared library;
+- the latest published stable xTBloom release (default baseline v0.2.3),
+  with its exact source SHA recorded and an explicitly selected matching
+  shared library;
 - DeePMD-kit with public C API version 30 or newer. API v30 provides
   `DP_DeepPotComputeCanonicalGraphGPU` for the validated packed
   block-diagonal fallback; API v31 or newer additionally provides the explicit

@@ -249,8 +249,12 @@ evidence boundary and batch-32 timing decomposition.
 ## Configure and test
 
 Use the same C++ compiler and MPI implementation as the selected LAMMPS
-binary. A stale xTBloom binary is intentionally not auto-discovered: supply the
-exact library built from the pinned source revision. For a CPU development
+binary. For new installations, choose the latest published stable xTBloom
+release (see the [build guide](docs/lammps-build-and-run.md)); the default
+source baseline is v0.2.3. A stale xTBloom binary is intentionally not
+auto-discovered: supply the exact library built from the selected clean
+source revision. Pin the SHA and library digest for reproducible benchmarks.
+For a CPU development
 build, first build only the xTBloom shared-library target with the LAMMPS
 toolchain (replace the compiler and LP64 provider paths as appropriate):
 
@@ -266,12 +270,14 @@ cmake --build ../xtbloom/build/lammps-dprc-cpu --target xtbloom --parallel
 sha256sum ../xtbloom/build/lammps-dprc-cpu/libxtbloom.so
 ```
 
-Then configure this repository:
+Then configure this repository against the exact selected source SHA:
 
 ```bash
+export DPRC_XTBLOOM_REVISION="$(git -C ../xtbloom rev-parse HEAD)"
 cmake -S . -B build -G Ninja \
   -DLAMMPS_SOURCE_DIR="$PWD/../lammps/src" \
   -DXTBLOOM_SOURCE_DIR="$PWD/../xtbloom" \
+  -DDPRC_EXPECTED_XTBLOOM_REVISION="$DPRC_XTBLOOM_REVISION" \
   -DXTBLOOM_GENERATED_INCLUDE_DIR="$PWD/../xtbloom/build/lammps-dprc-cpu/generated/include" \
   -DDPRC_XTBLOOM_LIBRARY="$PWD/../xtbloom/build/lammps-dprc-cpu/libxtbloom.so" \
   -DDPRC_EXPECTED_XTBLOOM_LIBRARY_SHA256=<sha256-printed-above> \
@@ -279,7 +285,8 @@ cmake -S . -B build -G Ninja \
   -DDPRC_LAMMPS_EXECUTABLE="$PWD/../lammps/build-qmmm-xtb-gpu-cuda/lmp"
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
-python3 tools/check_dependency_pins.py --required-only
+python3 tools/check_dependency_pins.py --required-only \
+  --xtbloom-revision "$DPRC_XTBLOOM_REVISION"
 ```
 
 Enable the batched classical CUDA backend only with an explicitly selected
