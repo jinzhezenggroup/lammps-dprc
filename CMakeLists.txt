@@ -29,11 +29,11 @@ get_filename_component(
   ABSOLUTE)
 
 set(LAMMPS_SOURCE_DIR "${_dprc_default_lammps}" CACHE PATH "Path to the pinned LAMMPS src directory")
-set(XTBLOOM_SOURCE_DIR "${_dprc_default_xtbloom}" CACHE PATH "Path to the pinned xTBloom source tree")
+set(XTBLOOM_SOURCE_DIR "${_dprc_default_xtbloom}" CACHE PATH "Path to the selected xTBloom source tree")
 set(DEEPMD_SOURCE_DIR "${_dprc_default_deepmd}" CACHE PATH
   "Path to the pinned DeePMD-kit checkout that produced the C API library")
 set(XTBLOOM_GENERATED_INCLUDE_DIR "${_dprc_default_xtbloom_generated}" CACHE PATH
-  "Path containing the generated xtbloom/version.h for the pinned source tree")
+  "Path containing the generated xtbloom/version.h for the selected source tree")
 set(DPRC_XTBLOOM_LIBRARY "" CACHE FILEPATH
   "Runtime-provided xTBloom shared library used by public-C-ABI integration tests")
 set(DPRC_EXPECTED_XTBLOOM_LIBRARY_SHA256 "" CACHE STRING
@@ -66,7 +66,7 @@ set(DPRC_XTBLOOM_CPU_THREADS "0" CACHE STRING
 set(DPRC_EXPECTED_LAMMPS_REVISION
     "7bd373ebc61a8028be955e6be862d5a091fd59c5" CACHE STRING "Supported LAMMPS revision")
 set(DPRC_EXPECTED_XTBLOOM_REVISION
-    "3c474e1c1b639098f72ae7523472bd5f65ad3ab5" CACHE STRING "Supported xTBloom revision")
+    "2cbdf1db8661ccbd5cb7d3d4bfc868a848cbbff3" CACHE STRING "Selected xTBloom revision (default: v0.2.3 stable release)")
 set(DPRC_EXPECTED_DEEPMD_REVISION
     "bdb40072d57109e25e17842d24e1f0a926c00632" CACHE STRING
     "Reviewed DeePMD DPA4c compact-evaluation revision")
