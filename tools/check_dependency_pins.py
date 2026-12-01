@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -109,6 +110,10 @@ def main() -> int:
         action="store_true",
         help="report dirty checkouts without returning failure",
     )
+    parser.add_argument(
+        "--xtbloom-revision",
+        help="explicit full Git SHA of the selected xTBloom stable release or diagnostic revision",
+    )
     parser.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     arguments = parser.parse_args()
 
@@ -117,6 +122,15 @@ def main() -> int:
         (repository_root / "config/dependencies.json").read_text(encoding="utf-8")
     )
     dependencies = manifest["dependencies"]
+    if arguments.xtbloom_revision is not None:
+        if not re.fullmatch(r"[0-9a-f]{40}", arguments.xtbloom_revision):
+            parser.error("--xtbloom-revision must be a full lowercase Git SHA")
+        dependencies = [
+            dict(item, revision=arguments.xtbloom_revision)
+            if item["name"] == "xtbloom"
+            else item
+            for item in dependencies
+        ]
     if arguments.required_only:
         dependencies = [item for item in dependencies if item["required"]]
 
