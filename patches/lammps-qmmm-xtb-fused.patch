@@ -977,3 +977,43 @@
  /* ----------------------------------------------------------------------
     TIP4P M-site position and linear O/H/H force redistribution
  ------------------------------------------------------------------------- */
+--- a/src/QMMM-XTB/qmmm_xtb_ewald.cpp
++++ b/src/QMMM-XTB/qmmm_xtb_ewald.cpp
+@@ -76,15 +76,33 @@
+   const int n = x.size() / 3;
+   matrix.assign(static_cast<std::size_t>(n) * n, -MY_PI / (alpha_ * alpha_ * volume_));
+ 
++  // Factor cos(k.(x_i - x_j)) = cos(k.x_i)*cos(k.x_j) + sin(k.x_i)*sin(k.x_j)
++  // so reciprocal trigonometric evaluations scale as O(N_k * N) rather than
++  // O(N_k * N^2), and fill only the lower triangle before mirroring.
++  std::vector<double> cos_phase(static_cast<std::size_t>(n));
++  std::vector<double> sin_phase(static_cast<std::size_t>(n));
+   for (const auto &term : kterms_) {
++    const double coeff2 = 2.0 * term.coefficient;
+     for (int i = 0; i < n; ++i) {
+-      for (int j = 0; j < n; ++j) {
+-        const double phase = term.k[0] * (x[3 * i] - x[3 * j]) +
+-            term.k[1] * (x[3 * i + 1] - x[3 * j + 1]) + term.k[2] * (x[3 * i + 2] - x[3 * j + 2]);
+-        matrix[static_cast<std::size_t>(i) * n + j] += 2.0 * term.coefficient * std::cos(phase);
++      const double phase =
++          term.k[0] * x[3 * i] + term.k[1] * x[3 * i + 1] + term.k[2] * x[3 * i + 2];
++      cos_phase[i] = std::cos(phase);
++      sin_phase[i] = std::sin(phase);
++    }
++    for (int i = 0; i < n; ++i) {
++      const double ci = coeff2 * cos_phase[i];
++      const double si = coeff2 * sin_phase[i];
++      double *row = matrix.data() + static_cast<std::size_t>(i) * n;
++      for (int j = 0; j <= i; ++j) {
++        row[j] += ci * cos_phase[j] + si * sin_phase[j];
+       }
+     }
+   }
++  for (int i = 0; i < n; ++i) {
++    for (int j = 0; j < i; ++j) {
++      matrix[static_cast<std::size_t>(j) * n + i] = matrix[static_cast<std::size_t>(i) * n + j];
++    }
++  }
+ 
+   for (int i = 0; i < n; ++i) {
+     matrix[static_cast<std::size_t>(i) * n + i] -= 2.0 * alpha_ / MY_PIS;

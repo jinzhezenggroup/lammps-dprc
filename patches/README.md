@@ -5,11 +5,13 @@
 `lammps-qmmm-xtb-fused.patch` derives from the five patched fused-fix/PPPM
 files in the recovered six-file LAMMPS QMMM-XTB patch. It additionally carries the
 reviewed per-initialization direct-image Ewald cache invalidation required
-when `change_box` alters the cell between successive runs. The independent
-`qmmm_xtb_ewald.cpp` micro-optimization is deliberately excluded. Instead the
-unmodified pinned Ewald source and header are compiled into the plugin under
-the private `DPRCXtbEwald` name, so a host without the QMMM-XTB package works
-and a host with it cannot interpose the original `QMMMXTBEwald` class.
+when `change_box` alters the cell between successive runs, and factors
+`cos(k.(x_i - x_j)) = cos(k.x_i)*cos(k.x_j) + sin(k.x_i)*sin(k.x_j)` with
+symmetric triangle mirroring in `qmmm_xtb_ewald.cpp` so large QM regions avoid
+`O(N_k * N_QM^2)` `std::cos` evaluations. The Ewald source and header remain
+compiled into the plugin under the private `DPRCXtbEwald` name, so a host
+without the QMMM-XTB package works and a host with it cannot interpose the
+original `QMMMXTBEwald` class.
 Hybrid type-map inspection uses LAMMPS's common `PairHybrid` base rather than
 the host-only overlay subclass, so `hybrid/overlay` and
 `hybrid/overlay/kk` both recognize the batched TIP4P proxy as MM-only and skip
