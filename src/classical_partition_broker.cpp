@@ -448,7 +448,7 @@ void ClassicalPartitionBroker::initialize_collective(
     candidate_qm_pppm_forces_.resize(atom_count_ * 3u);
     full_pppm_forces_.resize(atom_count_ * 3u);
     candidate_full_pppm_forces_.resize(atom_count_ * 3u);
-    preflight_records_.resize(4u * static_cast<std::size_t>(size_));
+    preflight_records_.resize(5u * static_cast<std::size_t>(size_));
   } catch (...) {
     storage_ready = false;
   }
@@ -488,16 +488,32 @@ void ClassicalPartitionBroker::initialize_collective(
 
 bool ClassicalPartitionBroker::mm_frame_is_valid(
     const ClassicalMmFrameView &frame) const noexcept {
-  return frame.timestep >= 0 && frame.position_count == 3u * atom_count_ &&
-         frame.charge_count == atom_count_ &&
-         finite_values(frame.positions, frame.position_count) &&
-         finite_values(frame.mm_charges, frame.charge_count);
+  if (frame.timestep < 0 || frame.position_count != 3u * atom_count_ ||
+      frame.charge_count != atom_count_ ||
+      !finite_values(frame.positions, frame.position_count) ||
+      !finite_values(frame.mm_charges, frame.charge_count))
+    return false;
+  if (frame.extra_site_count > 0) {
+    if (frame.extra_site_count >
+            static_cast<std::size_t>(std::numeric_limits<int>::max() / 3) ||
+        !finite_values(frame.extra_site_positions, 3u * frame.extra_site_count))
+      return false;
+  }
+  return true;
 }
 
 bool ClassicalPartitionBroker::qm_frame_is_valid(
     const ClassicalQmFrameView &frame) const noexcept {
-  return frame.timestep >= 0 && frame.charge_count == atom_count_ &&
-         finite_values(frame.qm_charges, frame.charge_count);
+  if (frame.timestep < 0 || frame.charge_count != atom_count_ ||
+      !finite_values(frame.qm_charges, frame.charge_count))
+    return false;
+  if (frame.extra_site_count > 0) {
+    if (frame.extra_site_count >
+            static_cast<std::size_t>(std::numeric_limits<int>::max()) ||
+        !finite_values(frame.extra_site_charges, frame.extra_site_count))
+      return false;
+  }
+  return true;
 }
 
 void ClassicalPartitionBroker::broadcast_root_error(ErrorKind &kind,
@@ -553,9 +569,10 @@ void ClassicalPartitionBroker::begin_mm(
   last_error_.clear();
   const int local_request = (request.pppm_potential ? 1 : 0) |
       (request.pppm_forces ? 2 : 0) | (request.retain_for_qm ? 4 : 0);
-  const std::array<std::int64_t, 4> local_preflight{
+  const std::array<std::int64_t, 5> local_preflight{
       local_frame.timestep, static_cast<std::int64_t>(local_request),
-      active_mm_ ? 0 : 1, mm_frame_is_valid(local_frame) ? 1 : 0};
+      active_mm_ ? 0 : 1, mm_frame_is_valid(local_frame) ? 1 : 0,
+      static_cast<std::int64_t>(local_frame.extra_site_count)};
   check_mpi(MPI_Allgather(local_preflight.data(),
                           static_cast<int>(local_preflight.size()),
                           MPI_INT64_T, preflight_records_.data(),
@@ -564,8 +581,10 @@ void ClassicalPartitionBroker::begin_mm(
             "MPI_Allgather classical MM preflight");
   const std::int64_t timestep = preflight_records_[0];
   const std::int64_t publication_request = preflight_records_[1];
+  const std::size_t extra_site_count =
+      static_cast<std::size_t>(preflight_records_[4]);
   for (int root = 0; root < size_; ++root) {
-    const std::size_t offset = 4u * static_cast<std::size_t>(root);
+    const std::size_t offset = 5u * static_cast<std::size_t>(root);
     if (preflight_records_[offset + 2] == 0) {
       last_error_ = "classical broker already has an active MM epoch";
       throw std::invalid_argument(last_error_);
@@ -582,6 +601,11 @@ void ClassicalPartitionBroker::begin_mm(
       last_error_ = "classical MM frame has invalid extents or values";
       throw std::invalid_argument(last_error_);
     }
+    if (static_cast<std::size_t>(preflight_records_[offset + 4]) !=
+        extra_site_count) {
+      last_error_ = "classical MM extra site counts do not match across partitions";
+      throw std::invalid_argument(last_error_);
+    }
   }
 
   const std::size_t rank_atoms =
@@ -591,14 +615,33 @@ void ClassicalPartitionBroker::begin_mm(
               gathered_positions_ + rank_coordinates);
   std::copy_n(local_frame.mm_charges, atom_count_,
               gathered_mm_charges_ + rank_atoms);
+  if (extra_site_count > 0) {
+    const std::size_t batch = static_cast<std::size_t>(size_);
+    if (rank_ == kBrokerRoot) {
+      gathered_extra_positions_.resize(batch * 3u * extra_site_count);
+      root_extra_potential_.resize(batch * extra_site_count);
+      root_extra_efield_.resize(batch * 3u * extra_site_count);
+    }
+    candidate_mm_extra_potential_.resize(extra_site_count);
+    candidate_mm_extra_efield_.resize(3u * extra_site_count);
+    check_mpi(MPI_Gather(local_frame.extra_site_positions,
+                         static_cast<int>(3u * extra_site_count), MPI_DOUBLE,
+                         rank_ == kBrokerRoot ? gathered_extra_positions_.data()
+                                              : nullptr,
+                         static_cast<int>(3u * extra_site_count), MPI_DOUBLE,
+                         kBrokerRoot, communicator_),
+              "MPI_Gather classical extra site positions");
+  }
   synchronize_shared_storage();
 
   ErrorKind root_error = ErrorKind::None;
   std::string diagnostic;
   if (rank_ == kBrokerRoot) {
     try {
-      ClassicalBatchInput input{static_cast<std::size_t>(size_),
-                                gathered_positions_, gathered_mm_charges_};
+      ClassicalBatchInput input{
+          static_cast<std::size_t>(size_), gathered_positions_,
+          gathered_mm_charges_, extra_site_count,
+          extra_site_count > 0 ? gathered_extra_positions_.data() : nullptr};
       ClassicalMmBatchOutput output{
           static_cast<std::size_t>(size_), root_pair_forces_,
           root_lj_energy_,                  root_coulomb_energy_,
@@ -606,7 +649,9 @@ void ClassicalPartitionBroker::begin_mm(
           root_mm_pppm_virial_,
           request.pppm_potential ? root_mm_pppm_potential_ : nullptr,
           request.pppm_forces ? root_mm_pppm_forces_ : nullptr,
-          request.retain_for_qm};
+          request.retain_for_qm,
+          extra_site_count > 0 ? root_extra_potential_.data() : nullptr,
+          extra_site_count > 0 ? root_extra_efield_.data() : nullptr};
       plan_->begin_mm(input, output);
     } catch (const std::invalid_argument &error) {
       root_error = ErrorKind::InvalidArgument;
@@ -649,12 +694,33 @@ void ClassicalPartitionBroker::begin_mm(
     std::copy_n(root_mm_pppm_forces_ + rank_coordinates,
                 static_cast<std::size_t>(coordinate_count_mpi_),
                 candidate_mm_pppm_forces_.data());
+  if (extra_site_count > 0) {
+    check_mpi(MPI_Scatter(rank_ == kBrokerRoot ? root_extra_potential_.data()
+                                               : nullptr,
+                          static_cast<int>(extra_site_count), MPI_DOUBLE,
+                          candidate_mm_extra_potential_.data(),
+                          static_cast<int>(extra_site_count), MPI_DOUBLE,
+                          kBrokerRoot, communicator_),
+              "MPI_Scatter classical extra site potential");
+    check_mpi(MPI_Scatter(rank_ == kBrokerRoot ? root_extra_efield_.data()
+                                               : nullptr,
+                          static_cast<int>(3u * extra_site_count), MPI_DOUBLE,
+                          candidate_mm_extra_efield_.data(),
+                          static_cast<int>(3u * extra_site_count), MPI_DOUBLE,
+                          kBrokerRoot, communicator_),
+              "MPI_Scatter classical extra site electric field");
+  }
 
   mm_pair_forces_.swap(candidate_mm_pair_forces_);
   if (request.pppm_potential)
     mm_pppm_potential_.swap(candidate_mm_pppm_potential_);
   if (request.pppm_forces)
     mm_pppm_forces_.swap(candidate_mm_pppm_forces_);
+  if (extra_site_count > 0) {
+    mm_extra_potential_.swap(candidate_mm_extra_potential_);
+    mm_extra_efield_.swap(candidate_mm_extra_efield_);
+  }
+  mm_extra_site_count_ = extra_site_count;
   pair_virial_.swap(candidate_pair_virial_);
   mm_pppm_virial_.swap(candidate_mm_pppm_virial_);
   std::swap(lj_energy_, candidate_lj_energy_);
@@ -665,15 +731,17 @@ void ClassicalPartitionBroker::begin_mm(
   mm_potential_valid_ = request.pppm_potential;
   mm_forces_valid_ = request.pppm_forces;
   active_timestep_ = request.retain_for_qm ? timestep : -1;
+  active_extra_site_count_ = request.retain_for_qm ? extra_site_count : 0;
   active_mm_ = request.retain_for_qm;
 }
 
 void ClassicalPartitionBroker::finish_qm(
     const ClassicalQmFrameView &local_frame) {
   last_error_.clear();
-  const std::array<std::int64_t, 4> local_preflight{
+  const std::array<std::int64_t, 5> local_preflight{
       local_frame.timestep, active_timestep_, active_mm_ ? 1 : 0,
-      qm_frame_is_valid(local_frame) ? 1 : 0};
+      qm_frame_is_valid(local_frame) ? 1 : 0,
+      static_cast<std::int64_t>(local_frame.extra_site_count)};
   check_mpi(MPI_Allgather(local_preflight.data(),
                           static_cast<int>(local_preflight.size()),
                           MPI_INT64_T, preflight_records_.data(),
@@ -682,7 +750,7 @@ void ClassicalPartitionBroker::finish_qm(
             "MPI_Allgather classical QM preflight");
   const std::int64_t timestep = preflight_records_[0];
   for (int root = 0; root < size_; ++root) {
-    const std::size_t offset = 4u * static_cast<std::size_t>(root);
+    const std::size_t offset = 5u * static_cast<std::size_t>(root);
     if (preflight_records_[offset + 2] == 0) {
       last_error_ = "classical broker has no active MM epoch";
       throw std::invalid_argument(last_error_);
@@ -700,6 +768,12 @@ void ClassicalPartitionBroker::finish_qm(
       last_error_ = "classical QM frame has invalid extents or values";
       throw std::invalid_argument(last_error_);
     }
+    if (static_cast<std::size_t>(preflight_records_[offset + 4]) !=
+        active_extra_site_count_) {
+      last_error_ =
+          "classical QM extra site count does not match the active MM epoch";
+      throw std::invalid_argument(last_error_);
+    }
   }
 
   const std::size_t rank_atoms =
@@ -707,14 +781,29 @@ void ClassicalPartitionBroker::finish_qm(
   const std::size_t rank_coordinates = 3u * rank_atoms;
   std::copy_n(local_frame.qm_charges, atom_count_,
               gathered_qm_charges_ + rank_atoms);
+  if (active_extra_site_count_ > 0) {
+    if (rank_ == kBrokerRoot)
+      gathered_extra_charges_.resize(static_cast<std::size_t>(size_) *
+                                     active_extra_site_count_);
+    check_mpi(MPI_Gather(local_frame.extra_site_charges,
+                         static_cast<int>(active_extra_site_count_), MPI_DOUBLE,
+                         rank_ == kBrokerRoot ? gathered_extra_charges_.data()
+                                              : nullptr,
+                         static_cast<int>(active_extra_site_count_), MPI_DOUBLE,
+                         kBrokerRoot, communicator_),
+              "MPI_Gather classical QM extra site charges");
+  }
   synchronize_shared_storage();
 
   ErrorKind root_error = ErrorKind::None;
   std::string diagnostic;
   if (rank_ == kBrokerRoot) {
     try {
-      ClassicalQmBatchInput input{static_cast<std::size_t>(size_),
-                                  gathered_qm_charges_};
+      ClassicalQmBatchInput input{
+          static_cast<std::size_t>(size_), gathered_qm_charges_,
+          active_extra_site_count_,
+          active_extra_site_count_ > 0 ? gathered_extra_charges_.data()
+                                       : nullptr};
       ClassicalQmBatchOutput output{
           static_cast<std::size_t>(size_), root_qm_pppm_forces_,
           root_full_pppm_forces_,          root_qm_pppm_energy_,
@@ -745,6 +834,7 @@ void ClassicalPartitionBroker::finish_qm(
   if (root_error != ErrorKind::None) {
     active_mm_ = false;
     active_timestep_ = -1;
+    active_extra_site_count_ = 0;
     throw_error(root_error, diagnostic);
   }
   synchronize_shared_storage();
@@ -762,6 +852,7 @@ void ClassicalPartitionBroker::finish_qm(
               candidate_full_pppm_virial_.data());
   active_mm_ = false;
   active_timestep_ = -1;
+  active_extra_site_count_ = 0;
 
   qm_pppm_forces_.swap(candidate_qm_pppm_forces_);
   full_pppm_forces_.swap(candidate_full_pppm_forces_);
@@ -778,6 +869,7 @@ void ClassicalPartitionBroker::clear_active_epoch() noexcept {
     plan_->cancel();
   active_mm_ = false;
   active_timestep_ = -1;
+  active_extra_site_count_ = 0;
 }
 
 void ClassicalPartitionBroker::cancel() noexcept { clear_active_epoch(); }
@@ -785,12 +877,19 @@ void ClassicalPartitionBroker::cancel() noexcept { clear_active_epoch(); }
 ClassicalMmResultView ClassicalPartitionBroker::mm_result() const {
   if (!mm_result_valid_)
     throw std::logic_error("classical broker has no published MM result");
-  return {mm_result_timestep_,      atom_count_,
-          mm_pair_forces_.data(),   lj_energy_,
-          coulomb_energy_,          pair_virial_.data(),
-          mm_pppm_energy_,          mm_pppm_virial_.data(),
+  return {mm_result_timestep_,
+          atom_count_,
+          mm_pair_forces_.data(),
+          lj_energy_,
+          coulomb_energy_,
+          pair_virial_.data(),
+          mm_pppm_energy_,
+          mm_pppm_virial_.data(),
           mm_potential_valid_ ? mm_pppm_potential_.data() : nullptr,
-          mm_forces_valid_ ? mm_pppm_forces_.data() : nullptr};
+          mm_forces_valid_ ? mm_pppm_forces_.data() : nullptr,
+          mm_extra_site_count_,
+          mm_extra_site_count_ > 0 ? mm_extra_potential_.data() : nullptr,
+          mm_extra_site_count_ > 0 ? mm_extra_efield_.data() : nullptr};
 }
 
 ClassicalQmResultView ClassicalPartitionBroker::qm_result() const {

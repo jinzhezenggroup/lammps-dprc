@@ -185,6 +185,43 @@ plugin load /path/to/dprcplugin.so
 The complete QM/MM plus DPA4c pair, KSpace, and fix commands are documented in
 [Build and run LAMMPS](lammps-build-and-run.md#essential-qmmm-plus-dpa4c-lammps-commands).
 
+### Covalent QM/MM link atoms
+
+When covalent bonds cross the QM/MM boundary (for example, side-chain or
+backbone cuts in an enzyme active site), `fix qmmm/xtb/dprc` supports virtual
+capping link atoms in both CPU (`pppm/dprc`, `pppm/tip4p/dprc`) and GPU batched
+(`pppm/tip4p/dprc/batch`) periodic electrostatic modes:
+
+```lammps
+fix qmmm qm qmmm/xtb/dprc elements ... cutoff 9.0 charge -1 uhf 0 \
+    method gfn2 link_auto link_distance 1.09
+```
+
+Supported link-atom keywords:
+
+- `link_auto`: automatically discovers every covalent bond connecting one atom
+  in the QM group to one MM atom.
+- `link <qm_id> <mm_id>`: explicitly registers a covalent boundary pair (may be
+  repeated).
+- `link_distance <d>` (default `1.09` Å): places each link atom at fixed
+  distance `d` from the QM boundary atom along the minimum-image QM–MM bond
+  vector.
+- `link_scale <g>`: places each link atom at fractional position
+  `r_L = r_Q + g * (r_M - r_Q)` (mutually exclusive with `link_distance`).
+- `link_element <symbol>` (default `H`): element of the capping link atom.
+
+To prevent unphysical short-range overpolarization (~0.4 Å separation between
+the link atom and the MM host atom `M1`), `fix qmmm/xtb/dprc` enforces a
+Z1/RCD-compatible zero-charge host contract (`|q[M1]| <= 1e-12`) and excludes
+`M1` from the xTB point-charge list. Users must zero and redistribute `M1`
+charges onto neighboring MM atoms during topology preparation so the total
+system charge remains neutral. All four periodic electrostatic terms (xTB
+short-range embedding, direct-Ewald QM image response, real-space `erf`
+subtraction, and PPPM reciprocal potential/field + QM density assignment) act
+at the true wrapped link-atom positions, and link forces are projected back onto
+the QM boundary atom and MM host atom via the exact analytic chain-rule
+Jacobian.
+
 ## Precision and scientific acceptance
 
 LAMMPS and xTBloom exchange IEEE binary64 values in atomic units at the public

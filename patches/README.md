@@ -18,6 +18,11 @@ the host-only overlay subclass, so `hybrid/overlay` and
 the redundant reference pair captures. The private adapter diagnostic is
 broadcast within each LAMMPS partition so CUDA allocation, internal runtime,
 validation, and true SCC failures remain distinguishable in launcher logs.
+Covalent QM/MM link atoms (`link`, `link_auto`, `link_distance`, `link_scale`,
+`link_element`) are supported across both CPU and GPU batched PPPM backends
+via virtual charge-site interpolation of MM potential/field, QM-only virtual
+link density assignment, and exact chain-rule force projection onto QM/MM
+boundary pairs.
 
 The original recovered patch, its baseline revision, and both SHA-256 values
 are recorded in `config/fused_lammps_sources.json`. At configure time,

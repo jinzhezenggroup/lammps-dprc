@@ -97,6 +97,12 @@ struct ClassicalBatchInput {
   std::size_t batch_count = 0;
   const double *positions = nullptr;
   const double *charges = nullptr;
+
+  // Optional virtual QM/MM link sites evaluated on the MM PPPM mesh and
+  // retained for the QM-only density pass.  Laid out frame-major, then
+  // site-major: batch_count * extra_site_count * 3 Cartesian coordinates.
+  std::size_t extra_site_count = 0;
+  const double *extra_site_positions = nullptr;
 };
 
 struct ClassicalMmBatchOutput {
@@ -125,6 +131,12 @@ struct ClassicalMmBatchOutput {
   // reject finish_qm() instead of inferring continuation from nullable output
   // pointers.
   bool retain_for_qm = true;
+
+  // Optional MM PPPM scalar potential (batch_count * extra_site_count) and
+  // ik electric field (batch_count * extra_site_count * 3) interpolated at
+  // ClassicalBatchInput::extra_site_positions.
+  double *extra_site_potential = nullptr;
+  double *extra_site_efield = nullptr;
 };
 
 // QM-only charges are supplied after batched SCC.  Positions and the MM state
@@ -133,6 +145,11 @@ struct ClassicalMmBatchOutput {
 struct ClassicalQmBatchInput {
   std::size_t batch_count = 0;
   const double *qm_charges = nullptr;
+
+  // Optional SCF charges for the virtual QM/MM link sites retained by
+  // begin_mm().  Layout: batch_count * extra_site_count.
+  std::size_t extra_site_count = 0;
+  const double *extra_site_charges = nullptr;
 };
 
 struct ClassicalQmBatchOutput {

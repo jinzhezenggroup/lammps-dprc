@@ -25,16 +25,20 @@ For one synchronized timestep the owner performs the following transaction:
    windows.  Execute one batched forward FFT, form the MM spectral potential,
    and execute batched inverse transforms for the scalar potential and the
    three electric-field components.
-3. Project the MM reciprocal potential at the QM atoms.  Add LAMMPS's uniform
-   background term and subtract the real-space `erf(alpha*r)/r` complement so
-   the xTBloom periodic operator has the same meaning as
-   `pppm/tip4p/dprc`.
-4. Call one xTBloom ragged-plan computation for the synchronized windows.
-   Stable window identity is also stable xTBloom plan-slot identity.
-5. Assign the QM-only charge density from the converged SCC charges.  Execute
-   the second batched forward FFT and the three inverse field transforms.
-   Obtain the MM/QM bilinear energy and virial from the retained MM and QM
-   spectra; do not perform a third forward FFT.
+3. Project the MM reciprocal potential at the QM atoms (and, when covalent
+   QM/MM link atoms are configured, interpolate both the MM scalar potential
+   and `ik` electric field at the wrapped virtual link-atom positions).  Add
+   LAMMPS's uniform background term and subtract the real-space
+   `erf(alpha*r)/r` complement so the xTBloom periodic operator has the same
+   meaning as `pppm/tip4p/dprc`.
+4. Call one xTBloom ragged-plan computation for the synchronized windows
+   (including any virtual link atoms).  Stable window identity is also stable
+   xTBloom plan-slot identity.
+5. Assign the QM-only charge density from the converged SCC charges (including
+   virtual link-atom SCF charges at their retained wrapped fractional
+   positions).  Execute the second batched forward FFT and the three inverse
+   field transforms.  Obtain the MM/QM bilinear energy and virial from the
+   retained MM and QM spectra; do not perform a third forward FFT.
 6. Interpolate the QM-only field for the QM/QM subtraction, add the retained MM
    field in-place, and interpolate the assembled full field for production
    PPPM publication.  Redistribute every M-site force to O/H/H with weights

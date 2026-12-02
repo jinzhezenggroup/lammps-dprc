@@ -528,9 +528,12 @@ void PPPMTIP4PDPRCBatched::compute(int eflag, int vflag) {
 
     if (stage_ == CaptureStage::Idle) {
       pack_frame(frame_positions_, frame_charges_);
+      const std::size_t extra_sites = extra_mm_positions_.size() / 3u;
       broker_->begin_mm({static_cast<std::int64_t>(update->ntimestep),
                          frame_positions_.data(), frame_positions_.size(),
-                         frame_charges_.data(), frame_charges_.size()});
+                         frame_charges_.data(), frame_charges_.size(),
+                         extra_sites,
+                         extra_sites > 0 ? extra_mm_positions_.data() : nullptr});
       const DPRC::ClassicalMmResultView result = broker_->mm_result();
       publish_kspace(nullptr, result.mm_pppm_energy, result.mm_pppm_virial,
                      eflag, vflag);
@@ -540,8 +543,11 @@ void PPPMTIP4PDPRCBatched::compute(int eflag, int vflag) {
 
     if (stage_ == CaptureStage::MmCached) {
       pack_frame(frame_positions_, frame_charges_);
+      const std::size_t extra_sites = extra_qm_charges_.size();
       broker_->finish_qm({static_cast<std::int64_t>(update->ntimestep),
-                          frame_charges_.data(), frame_charges_.size()});
+                          frame_charges_.data(), frame_charges_.size(),
+                          extra_sites,
+                          extra_sites > 0 ? extra_qm_charges_.data() : nullptr});
       const DPRC::ClassicalQmResultView result = broker_->qm_result();
       publish_kspace(result.qm_pppm_forces, result.qm_pppm_energy,
                      result.qm_pppm_virial, eflag, vflag);
@@ -563,6 +569,19 @@ void PPPMTIP4PDPRCBatched::compute_group_potential(double *, int, int, bool) {
       "KSpace style pppm/tip4p/dprc/batch requires reuse of the retained batched MM solve");
 }
 
+void PPPMTIP4PDPRCBatched::set_extra_mm_sites(int n_sites,
+                                              const double *coords) {
+  if (n_sites <= 0) {
+    extra_mm_positions_.clear();
+    return;
+  }
+  if (!coords)
+    error->all(FLERR,
+               "Batched DPRc KSpace received null virtual link coordinates");
+  extra_mm_positions_.assign(coords,
+                             coords + static_cast<std::size_t>(3) * n_sites);
+}
+
 void PPPMTIP4PDPRCBatched::project_last_solve_potential(
     double *potential, int sensor_groupbit) {
   if (!potential || stage_ != CaptureStage::MmReady)
@@ -577,6 +596,44 @@ void PPPMTIP4PDPRCBatched::project_last_solve_potential(
     if (atom->mask[index] & sensor_groupbit)
       potential[index] = result.mm_pppm_potential[slot];
   }
+}
+
+void PPPMTIP4PDPRCBatched::project_last_solve_potential_and_sites(
+    double *potential, int sensor_groupbit, int n_sites, const double *,
+    double *site_potential, double *site_efield) {
+  project_last_solve_potential(potential, sensor_groupbit);
+  if (n_sites <= 0)
+    return;
+  const DPRC::ClassicalMmResultView result = broker_->mm_result();
+  if (result.extra_site_count != static_cast<std::size_t>(n_sites) ||
+      (site_potential && !result.extra_site_potential) ||
+      (site_efield && !result.extra_site_efield))
+    error->all(
+        FLERR,
+        "Retained batched MM solve does not match requested virtual link sites");
+  if (site_potential)
+    std::copy_n(result.extra_site_potential, static_cast<std::size_t>(n_sites),
+                site_potential);
+  if (site_efield)
+    std::copy_n(result.extra_site_efield,
+                static_cast<std::size_t>(3) * n_sites, site_efield);
+}
+
+void PPPMTIP4PDPRCBatched::set_extra_qm_sites(int n_sites, const double *,
+                                              const double *charges) {
+  if (n_sites <= 0) {
+    clear_extra_qm_sites();
+    return;
+  }
+  if (!charges)
+    error->all(FLERR,
+               "Batched DPRc KSpace received null virtual link charges");
+  extra_qm_charges_.assign(charges,
+                           charges + static_cast<std::size_t>(n_sites));
+}
+
+void PPPMTIP4PDPRCBatched::clear_extra_qm_sites() noexcept {
+  extra_qm_charges_.clear();
 }
 
 void PPPMTIP4PDPRCBatched::cache_last_solve_as_mm() {
@@ -608,6 +665,8 @@ void PPPMTIP4PDPRCBatched::commit_fused_full_solve(
 void PPPMTIP4PDPRCBatched::discard_fused_full_solve() noexcept {
   if (broker_)
     broker_->cancel();
+  extra_mm_positions_.clear();
+  extra_qm_charges_.clear();
   stage_ = CaptureStage::Idle;
   publication_kind_ = PublicationKind::None;
   token_ = {};
@@ -716,7 +775,9 @@ double PPPMTIP4PDPRCBatched::memory_usage() {
   return static_cast<double>(stable_tags_.capacity() * sizeof(tagint) +
                              stable_local_indices_.capacity() * sizeof(int) +
                              (frame_positions_.capacity() +
-                              frame_charges_.capacity()) *
+                              frame_charges_.capacity() +
+                              extra_mm_positions_.capacity() +
+                              extra_qm_charges_.capacity()) *
                                  sizeof(double));
 }
 

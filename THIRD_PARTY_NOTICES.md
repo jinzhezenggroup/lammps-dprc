@@ -19,7 +19,7 @@ build tree. Those bytes and their distribution boundary are recorded below.
   recorded in `config/fused_lammps_sources.json`; the same input digests are
   independently checked by `config/dependencies.json`.
 - Retained patch: `patches/lammps-qmmm-xtb-fused.patch`, SHA-256
-  `6ebf253697895f6ba9e234ed66e3839d8af2caa66b40e451fb164bbaf9274775`.
+  `fe7d3dcd2876b6c42434eff6e1cbf1b5b71164d3d014d6af408353169102bb14`.
   It derives from the fused fix/PPPM subset of the recovered six-file patch at
   SHA-256
   `f793e88d1ae7051eb5bbbaf7f6b9ac71e91f8ac460d4531713aa935d72f06ffd`

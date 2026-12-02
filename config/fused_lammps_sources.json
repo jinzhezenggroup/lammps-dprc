@@ -5,7 +5,7 @@
   "license": "GPL-2.0-only",
   "patch": {
     "path": "patches/lammps-qmmm-xtb-fused.patch",
-    "sha256": "6ebf253697895f6ba9e234ed66e3839d8af2caa66b40e451fb164bbaf9274775",
+    "sha256": "fe7d3dcd2876b6c42434eff6e1cbf1b5b71164d3d014d6af408353169102bb14",
     "derived_from": {
       "path": "external/fused-recovery/lammps-9ab8ca5-fused-final.patch",
       "sha256": "f793e88d1ae7051eb5bbbaf7f6b9ac71e91f8ac460d4531713aa935d72f06ffd",
@@ -16,22 +16,22 @@
     {
       "path": "src/QMMM-XTB/fix_qmmm_xtb.cpp",
       "input_sha256": "921cdd2cc3be8623b8da030d1078e4eb21200aa08e9cb0cedcebf5024a8e3454",
-      "output_sha256": "3952ac0164e7edf442f5420f98d0c6bbd605bd51b40c6f92d8b05828290afa76"
+      "output_sha256": "c11b9f68074b1aeeb9b40d3ce0156506208f7b252b4e23a38d9d50e903244273"
     },
     {
       "path": "src/QMMM-XTB/fix_qmmm_xtb.h",
       "input_sha256": "886d7e9a6bf55952c06b554f6c329b4d2e2d3d8132c48afe670c1009be612e77",
-      "output_sha256": "f518f57762f297613b9a9a268c94f526b437c83bb93f69056e6e46b742b20398"
+      "output_sha256": "5aadcb53c3cb93e57949e156c81ecf1d520e47bb66b2f6628634272cbecca8e3"
     },
     {
       "path": "src/QMMM-XTB/pppm_tip4p_xtb.h",
       "input_sha256": "2f2167b3b435fde0e9262a01f362a472f6d255d0f0409b1e82ce9ff5f1eba422",
-      "output_sha256": "4cc6a2b5d73770c842f6c872249e895a61e5dd6c51e1d56f068cf1dc1a5d8784"
+      "output_sha256": "2e35d7cfe71320fddd2429701ac5856083888eb71a6babe476eb472fd4a66e64"
     },
     {
       "path": "src/QMMM-XTB/pppm_xtb.h",
       "input_sha256": "eb326b5bc8ed233ccd58e32c2e11c529033b3b12d9881eadcd4f0577f15957a5",
-      "output_sha256": "38e1f8f5176d09c9e45b9ea86d60122c92885fd9b1d8bb9cf02ff3cdbb606165"
+      "output_sha256": "c1709043969679f348a6f23170535ec649417a6c57882c6e629e8b9ac3391343"
     },
     {
       "path": "src/QMMM-XTB/qmmm_xtb_ewald.cpp",
@@ -46,7 +46,7 @@
     {
       "path": "src/QMMM-XTB/qmmm_xtb_pppm.cpp",
       "input_sha256": "8c85ce5d1bfb68b1f58ab7b84ac89c4c4c2fa2b5bd57a9315c427426447f7b23",
-      "output_sha256": "5763e433d0322302adfd7e0a2e5118fbcf72172c84e5a41aba560341d0af6817"
+      "output_sha256": "b271cfc48063dbd5c53f7526b94bafe2684bf3490a0f9ffad92501ebd6dfe802"
     }
   ]
 }
