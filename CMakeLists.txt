@@ -1182,6 +1182,9 @@ if(DPRC_BUILD_TESTING)
   add_test(NAME workload.deepmd_center_mask_input
     COMMAND "${Python3_EXECUTABLE}"
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/deepmd_center_mask_input_test.py")
+  add_test(NAME workload.deepmd_special_bonds_input
+    COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/deepmd_special_bonds_input_test.py")
 
   if(UNIX AND NOT APPLE)
     add_test(NAME lammps.plugin.symbols
@@ -1272,6 +1275,17 @@ if(DPRC_BUILD_TESTING)
         set_tests_properties(lammps.deepmd_c_api.qmmm_overlay PROPERTIES
           TIMEOUT 240 LABELS "cuda;gpu;qmmm;deepmd")
       endif()
+      add_test(NAME lammps.deepmd_c_api.special_bonds
+        COMMAND "${Python3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_lammps_deepmd_special_bonds.py"
+          --lammps "${DPRC_LAMMPS_EXECUTABLE}"
+          --dprc-plugin $<TARGET_FILE:dprcplugin>
+          --model "${_dprc_deepmd_model_realpath}"
+          --deepmd-revision "${DPRC_DEEPMD_MANIFEST_REVISION}"
+          --evidence
+            "${CMAKE_CURRENT_BINARY_DIR}/deepmd-special-bonds-evidence.json")
+      set_tests_properties(lammps.deepmd_c_api.special_bonds PROPERTIES
+        TIMEOUT 180 LABELS "cuda;gpu;deepmd")
       if(MPIEXEC_EXECUTABLE)
         add_test(NAME lammps.deepmd_c_api.partition_batch
           COMMAND "${Python3_EXECUTABLE}"

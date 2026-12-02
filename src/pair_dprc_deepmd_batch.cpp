@@ -445,6 +445,60 @@ void PairDPRCDeepMDBatch::build_compact_graph(
                           static_cast<float>(dy / distance_unit_factor_),
                           static_cast<float>(dz / distance_unit_factor_)}});
     }
+    // Recover bonded pairs omitted from the pair neighbor list by zero
+    // special_bonds weights (for example covalent QM--QM and QM--MM 1-2 and
+    // 1-3 pairs under special_bonds amber), matching select_model_atoms().
+    // Deduplicate against already collected edges because KSpace-enabled pair
+    // styles retain SBBITS-tagged 1-2/1-3 entries in list->firstneigh, and
+    // small covalent rings may list a partner at more than one bond level.
+    if (atom->molecular != Atom::ATOMIC && atom->special && atom->nspecial) {
+      const bool destination_is_center =
+          (atom->mask[center] & center_group_bit_) != 0;
+      for (int level = 1; level <= 3; ++level) {
+        if (force->special_lj[level] != 0.0 ||
+            force->special_coul[level] != 0.0)
+          continue;
+        const int begin = level == 1 ? 0 : atom->nspecial[center][level - 2];
+        const int end = atom->nspecial[center][level - 1];
+        for (int slot = begin; slot < end; ++slot) {
+          const tagint tag = atom->special[center][slot];
+          const int owner = atom->map(tag);
+          if (owner < 0 || owner >= nlocal || !selected[owner])
+            continue;
+          const int source_node = atom_to_node[owner];
+          if (source_node < 0)
+            continue;
+          const bool source_is_center =
+              (atom->mask[owner] & center_group_bit_) != 0;
+          if (!DPRC::keep_dprc_canonical_edge(destination_is_center,
+                                              source_is_center))
+            continue;
+          double dx = atom->x[owner][0] - atom->x[center][0];
+          double dy = atom->x[owner][1] - atom->x[center][1];
+          double dz = atom->x[owner][2] - atom->x[center][2];
+          domain->minimum_image(FLERR, dx, dy, dz);
+          if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz))
+            throw std::invalid_argument(
+                "canonical DPA4c graph contains a non-finite displacement");
+          if (dx * dx + dy * dy + dz * dz >= cutoff_sq)
+            continue;
+          const DPRC::CanonicalEdgeOrderKey candidate_key{
+              static_cast<std::int64_t>(atom->tag[owner]),
+              static_cast<std::uint32_t>(source_node),
+              static_cast<float>(dx / distance_unit_factor_),
+              static_cast<float>(dy / distance_unit_factor_),
+              static_cast<float>(dz / distance_unit_factor_)};
+          const bool duplicate = std::any_of(
+              pending.begin(), pending.end(), [&](const PendingEdge &existing) {
+                return DPRC::canonical_edge_duplicate(existing.key,
+                                                      candidate_key);
+              });
+          if (duplicate)
+            continue;
+          pending.push_back({candidate_key});
+        }
+      }
+    }
     std::sort(pending.begin(), pending.end(),
               [](const PendingEdge &left, const PendingEdge &right) {
                 return DPRC::canonical_edge_order_less(left.key, right.key);

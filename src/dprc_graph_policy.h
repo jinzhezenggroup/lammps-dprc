@@ -1,6 +1,7 @@
 #ifndef LAMMPS_DPRC_GRAPH_POLICY_H
 #define LAMMPS_DPRC_GRAPH_POLICY_H
 
+#include <cmath>
 #include <cstdint>
 
 namespace DPRC {
@@ -35,6 +36,21 @@ inline bool canonical_edge_order_less(const CanonicalEdgeOrderKey &left,
   if (left.dy != right.dy) return left.dy < right.dy;
   if (left.dz != right.dz) return left.dz < right.dz;
   return left.source_node < right.source_node;
+}
+
+// Return true when two canonical edges represent the same directed source and
+// periodic displacement within float conversion tolerance. Used when
+// build_compact_graph() recovers zero-weight special_bonds pairs from
+// atom->special so KSpace-enabled neighbor lists (which retain SBBITS-tagged
+// 1-2/1-3 pairs in firstneigh) and small rings never insert duplicate edges.
+inline bool canonical_edge_duplicate(const CanonicalEdgeOrderKey &left,
+                                     const CanonicalEdgeOrderKey &right,
+                                     float tolerance = 1.0e-4f) noexcept {
+  return left.source_tag == right.source_tag &&
+         left.source_node == right.source_node &&
+         std::fabs(left.dx - right.dx) < tolerance &&
+         std::fabs(left.dy - right.dy) < tolerance &&
+         std::fabs(left.dz - right.dz) < tolerance;
 }
 
 }  // namespace DPRC

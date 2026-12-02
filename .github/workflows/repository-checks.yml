@@ -52,6 +52,7 @@ jobs:
           python tests/lammps_xtb_oracle_compare_test.py
           python tests/deepmd_overlay_input_test.py
           python tests/deepmd_center_mask_input_test.py
+          python tests/deepmd_special_bonds_input_test.py
           python tests/unqualified_dpa4c_generator_test.py
 
   lammps-cpu-smoke:

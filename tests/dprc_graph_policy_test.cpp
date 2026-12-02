@@ -31,5 +31,20 @@ int main() {
   if (edges[2].source_tag != 4 || edges[2].dy != 2.0f ||
       edges[3].source_tag != 9)
     return EXIT_FAILURE;
+
+  // Duplicate detection for special_bonds recovery under KSpace-enabled
+  // neighbor lists: matching (tag, node, displacement) within float tolerance
+  // must deduplicate, while distinct periodic images or atoms remain distinct.
+  const DPRC::CanonicalEdgeOrderKey neighbor_edge{4, 1, 1.52f, -0.34f, 0.12f};
+  const DPRC::CanonicalEdgeOrderKey recovered_same{
+      4, 1, 1.520001f, -0.340001f, 0.120001f};
+  const DPRC::CanonicalEdgeOrderKey distinct_image{4, 1, 1.52f, 9.66f, 0.12f};
+  const DPRC::CanonicalEdgeOrderKey distinct_atom{5, 2, 1.52f, -0.34f, 0.12f};
+  if (!DPRC::canonical_edge_duplicate(neighbor_edge, recovered_same))
+    return EXIT_FAILURE;
+  if (DPRC::canonical_edge_duplicate(neighbor_edge, distinct_image))
+    return EXIT_FAILURE;
+  if (DPRC::canonical_edge_duplicate(neighbor_edge, distinct_atom))
+    return EXIT_FAILURE;
   return EXIT_SUCCESS;
 }
