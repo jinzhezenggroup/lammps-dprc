@@ -19,15 +19,17 @@ build tree. Those bytes and their distribution boundary are recorded below.
   recorded in `config/fused_lammps_sources.json`; the same input digests are
   independently checked by `config/dependencies.json`.
 - Retained patch: `patches/lammps-qmmm-xtb-fused.patch`, SHA-256
-  `8d4ceb3bc709f29edb068321a6b9f893aaf29d941d961b63f1d5eae6678307ba`.
+  `6ebf253697895f6ba9e234ed66e3839d8af2caa66b40e451fb164bbaf9274775`.
   It derives from the fused fix/PPPM subset of the recovered six-file patch at
   SHA-256
   `f793e88d1ae7051eb5bbbaf7f6b9ac71e91f8ac460d4531713aa935d72f06ffd`
   based on LAMMPS revision `9ab8ca565e0f71d967587e0bca2015f7d689f19f`.
-  The recovered `qmmm_xtb_ewald.cpp` optimization is excluded. The unmodified
-  pinned Ewald source and header are instead compiled under the private
-  `DPRCXtbEwald` name so the plugin does not require or interpose on the host's
-  optional `QMMMXTBEwald` implementation.
+  The private `DPRCXtbEwald` copy (`qmmm_xtb_ewald.cpp`) additionally factors
+  `cos(k.(x_i - x_j)) = cos(k.x_i)*cos(k.x_j) + sin(k.x_i)*sin(k.x_j)` and
+  mirrors the symmetric response matrix so reciprocal-space evaluations scale
+  as `O(N_k * N_QM)` instead of `O(N_k * N_QM^2)` while remaining compiled
+  under the private `DPRCXtbEwald` name so the plugin does not require or
+  interpose on the host's optional `QMMMXTBEwald` implementation.
   The retained delta additionally invalidates the direct-image Ewald cache at
   each LAMMPS initialization so a `change_box` command between runs cannot
   reuse reciprocal coefficients from the preceding cell.  It also makes the

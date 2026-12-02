@@ -1210,6 +1210,17 @@ if(DPRC_BUILD_TESTING)
         --output-dir "${_dprc_fused_source_dir}"
         --check)
 
+    add_executable(dprc_xtb_ewald_response_test
+      tests/dprc_xtb_ewald_response_test.cpp
+      "${_dprc_reference_ewald_source}")
+    target_compile_definitions(dprc_xtb_ewald_response_test PRIVATE
+      QMMMXTBEwald=DPRCXtbEwald)
+    target_include_directories(dprc_xtb_ewald_response_test PRIVATE
+      "${_dprc_fused_source_dir}"
+      "${LAMMPS_SOURCE_DIR}"
+      "${LAMMPS_SOURCE_DIR}/QMMM-XTB")
+    add_test(NAME xtb.ewald_response COMMAND dprc_xtb_ewald_response_test)
+
     add_executable(xtbloom_plan_executor_test
       tests/xtbloom_plan_executor_test.cpp)
     target_link_libraries(xtbloom_plan_executor_test PRIVATE

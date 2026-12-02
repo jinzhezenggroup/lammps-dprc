@@ -222,7 +222,10 @@ the next base PPPM solve overwrites the abandoned field. A new DPRC pre-force
 transaction also discards any token orphaned by a later force-pipeline failure
 before the production KSpace call. Each new LAMMPS run/minimization also
 invalidates the cached direct-image Ewald operator, so a command-driven cell
-change between runs rebuilds its reciprocal coefficients.
+change between runs rebuilds its reciprocal coefficients; the fused
+`DPRCXtbEwald::response` implementation factorizes `cos(k.(x_i - x_j))` into
+`O(N_k * N_QM)` `cos`/`sin` evaluations with symmetric mirroring to avoid
+quadratic trig overhead on large QM regions.
 
 The plugin does not define the original `FixQMMMXTB`, `PPPMXTB`,
 `PPPMTIP4PXTB`, or `lammps_qmmm_xtb_*` symbols. The final ELF export allowlist

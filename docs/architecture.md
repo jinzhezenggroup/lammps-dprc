@@ -169,10 +169,15 @@ differences and same-instance exception recovery.  The batched CUDA derived
 style has additionally passed a real RTX 5090 triclinic reference comparison;
 long production trajectories and archived performance evidence remain open.
 
-The direct QM-image Ewald coefficients are cached within a run. Every LAMMPS
-`init()` boundary invalidates that cache, so an explicit `change_box` between
-runs cannot reuse coefficients from the old cell. Continuously changing-box
-fixes remain rejected.
+The direct QM-image Ewald coefficients are cached within a run, and
+`DPRCXtbEwald::response` (via `patches/lammps-qmmm-xtb-fused.patch`) factorizes
+`cos(k.(x_i - x_j)) = cos(k.x_i)*cos(k.x_j) + sin(k.x_i)*sin(k.x_j)` over the
+lower triangle before mirroring, reducing reciprocal trigonometric work from
+`O(N_k * N_QM^2)` to `O(N_k * N_QM)` while preserving exact symmetry and
+`< 1e-13` parity for large QM regions. Every LAMMPS `init()` boundary
+invalidates the cached cell operator, so an explicit `change_box` between runs
+cannot reuse coefficients from the old cell. Continuously changing-box fixes
+remain rejected.
 
 Other steady-state work to remove:
 
