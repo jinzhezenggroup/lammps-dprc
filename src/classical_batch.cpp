@@ -420,9 +420,22 @@ class CpuClassicalBatchPlan final : public ClassicalBatchPlan {
     std::vector<double> mm_forces;
     if (output.mm_pppm_forces)
       mm_forces.assign(coordinate_count, 0.0);
+    const std::size_t extra_total =
+        checked_product(input.batch_count, input.extra_site_count, "extra sites");
+    std::vector<double> extra_potential;
+    if (input.extra_site_count > 0 && output.extra_site_potential)
+      extra_potential.assign(extra_total, 0.0);
+    std::vector<double> extra_efield;
+    if (input.extra_site_count > 0 && output.extra_site_efield)
+      extra_efield.assign(checked_product(extra_total, 3, "extra efield"), 0.0);
+    const bool compute_scalar =
+        output.mm_pppm_potential != nullptr ||
+        (input.extra_site_count > 0 && output.extra_site_potential != nullptr);
     std::vector<FrameSites> sites;
+    std::vector<std::vector<Vec3>> extra_sites;
     std::vector<PppmSolve> solves;
     sites.reserve(input.batch_count);
+    extra_sites.reserve(input.batch_count);
     solves.reserve(input.batch_count);
 
     for (std::size_t frame = 0; frame < input.batch_count; ++frame) {
@@ -433,8 +446,7 @@ class CpuClassicalBatchPlan final : public ClassicalBatchPlan {
       compute_real_space(sites.back().atoms, sites.back().charges, charges, frame_forces,
                          lj_energy[frame], coulomb_energy[frame],
                          pair_virial.data() + 6 * frame);
-      solves.push_back(solve_pppm(sites.back().charges, charges,
-                                  output.mm_pppm_potential != nullptr));
+      solves.push_back(solve_pppm(sites.back().charges, charges, compute_scalar));
       mm_energy[frame] = solves.back().energy;
       std::copy(solves.back().virial.begin(), solves.back().virial.end(),
                 mm_virial.begin() + static_cast<std::ptrdiff_t>(6 * frame));
@@ -446,6 +458,20 @@ class CpuClassicalBatchPlan final : public ClassicalBatchPlan {
           output.mm_pppm_potential
               ? mm_potential.data() + frame * topology_.atom_count
               : nullptr);
+      if (input.extra_site_count > 0) {
+        const double *frame_extra =
+            input.extra_site_positions + 3 * frame * input.extra_site_count;
+        extra_sites.push_back(
+            make_extra_fractional_sites(frame_extra, input.extra_site_count));
+        interpolate_extra_pppm(
+            extra_sites.back(), solves.back(),
+            output.extra_site_potential
+                ? extra_potential.data() + frame * input.extra_site_count
+                : nullptr,
+            output.extra_site_efield
+                ? extra_efield.data() + 3 * frame * input.extra_site_count
+                : nullptr);
+      }
     }
 
     std::copy(pair_forces.begin(), pair_forces.end(), output.pair_forces);
@@ -458,10 +484,18 @@ class CpuClassicalBatchPlan final : public ClassicalBatchPlan {
       std::copy(mm_potential.begin(), mm_potential.end(), output.mm_pppm_potential);
     if (output.mm_pppm_forces)
       std::copy(mm_forces.begin(), mm_forces.end(), output.mm_pppm_forces);
+    if (input.extra_site_count > 0 && output.extra_site_potential)
+      std::copy(extra_potential.begin(), extra_potential.end(),
+                output.extra_site_potential);
+    if (input.extra_site_count > 0 && output.extra_site_efield)
+      std::copy(extra_efield.begin(), extra_efield.end(),
+                output.extra_site_efield);
 
     if (output.retain_for_qm) {
       cached_batch_count_ = input.batch_count;
+      cached_extra_site_count_ = input.extra_site_count;
       cached_sites_ = std::move(sites);
+      cached_extra_sites_ = std::move(extra_sites);
       mm_solve_ = std::move(solves);
       cached_mm_charges_.assign(
           input.charges,
@@ -480,6 +514,8 @@ class CpuClassicalBatchPlan final : public ClassicalBatchPlan {
     if (!active_) throw std::logic_error("no classical MM epoch is active");
     if (input.batch_count != cached_batch_count_)
       throw std::invalid_argument("QM batch count does not match the active MM epoch");
+    if (input.extra_site_count != cached_extra_site_count_)
+      throw std::invalid_argument("QM extra site count does not match the active MM epoch");
 
     const std::size_t coordinate_count = checked_product(
         checked_product(input.batch_count, topology_.atom_count, "batch atoms"), 3,
@@ -497,7 +533,14 @@ class CpuClassicalBatchPlan final : public ClassicalBatchPlan {
       const double *qm_charges = input.qm_charges + frame * topology_.atom_count;
       const double *mm_charges =
           cached_mm_charges_.data() + frame * topology_.atom_count;
-      PppmSolve qm = solve_pppm(cached_sites_[frame].charges, qm_charges, false);
+      const std::vector<Vec3> *frame_extra_sites =
+          input.extra_site_count > 0 ? &cached_extra_sites_[frame] : nullptr;
+      const double *frame_extra_charges =
+          input.extra_site_count > 0
+              ? input.extra_site_charges + frame * input.extra_site_count
+              : nullptr;
+      PppmSolve qm = solve_pppm(cached_sites_[frame].charges, qm_charges, false,
+                                frame_extra_sites, frame_extra_charges);
       qm_energy[frame] = qm.energy;
       std::copy(qm.virial.begin(), qm.virial.end(),
                 qm_virial.begin() + static_cast<std::ptrdiff_t>(6 * frame));
@@ -526,7 +569,9 @@ class CpuClassicalBatchPlan final : public ClassicalBatchPlan {
   void cancel() noexcept override {
     active_ = false;
     cached_batch_count_ = 0;
+    cached_extra_site_count_ = 0;
     cached_sites_.clear();
+    cached_extra_sites_.clear();
     mm_solve_.clear();
     cached_mm_charges_.clear();
   }
@@ -627,6 +672,16 @@ class CpuClassicalBatchPlan final : public ClassicalBatchPlan {
     for (std::size_t index = 0; index < charges; ++index)
       if (!std::isfinite(input.charges[index]))
         throw std::invalid_argument("classical charges must be finite");
+    if (input.extra_site_count > 0) {
+      if (!input.extra_site_positions)
+        throw std::invalid_argument("classical extra site positions must be non-null");
+      const std::size_t extra_coords = checked_product(
+          checked_product(input.batch_count, input.extra_site_count, "extra sites"), 3,
+          "extra coordinates");
+      for (std::size_t index = 0; index < extra_coords; ++index)
+        if (!std::isfinite(input.extra_site_positions[index]))
+          throw std::invalid_argument("classical extra site positions must be finite");
+    }
   }
 
   void validate_begin(const ClassicalBatchInput &input,
@@ -656,6 +711,15 @@ class CpuClassicalBatchPlan final : public ClassicalBatchPlan {
     for (std::size_t index = 0; index < count; ++index)
       if (!std::isfinite(input.qm_charges[index]))
         throw std::invalid_argument("classical QM charges must be finite");
+    if (input.extra_site_count > 0) {
+      if (!input.extra_site_charges)
+        throw std::invalid_argument("classical QM extra site charges must be non-null");
+      const std::size_t extra_count =
+          checked_product(input.batch_count, input.extra_site_count, "QM extra charges");
+      for (std::size_t index = 0; index < extra_count; ++index)
+        if (!std::isfinite(input.extra_site_charges[index]))
+          throw std::invalid_argument("classical QM extra site charges must be finite");
+    }
   }
 
   [[nodiscard]] FrameSites make_fractional_sites(const double *positions) const {
@@ -837,12 +901,26 @@ class CpuClassicalBatchPlan final : public ClassicalBatchPlan {
     return result;
   }
 
-  [[nodiscard]] PppmSolve solve_pppm(const std::vector<Vec3> &sites,
-                                     const double *charges,
-                                     bool compute_scalar_grid) const {
+  [[nodiscard]] std::vector<Vec3> make_extra_fractional_sites(
+      const double *positions, std::size_t site_count) const {
+    std::vector<Vec3> result(site_count);
+    for (std::size_t site = 0; site < site_count; ++site) {
+      Vec3 shifted = {positions[3 * site] - topology_.cell.boxlo[0],
+                      positions[3 * site + 1] - topology_.cell.boxlo[1],
+                      positions[3 * site + 2] - topology_.cell.boxlo[2]};
+      result[site] = wrap_fractional(multiply(hinv_, shifted));
+    }
+    return result;
+  }
+
+  [[nodiscard]] PppmSolve solve_pppm(
+      const std::vector<Vec3> &sites, const double *charges,
+      bool compute_scalar_grid,
+      const std::vector<Vec3> *extra_sites = nullptr,
+      const double *extra_charges = nullptr) const {
     std::vector<Complex> density(mesh_.count, Complex{});
-    for (std::size_t atom = 0; atom < topology_.atom_count; ++atom) {
-      const Assignment map = assignment(sites[atom]);
+    auto deposit = [&](const Vec3 &site, double charge) {
+      const Assignment map = assignment(site);
       for (int iz = spline_.lower; iz <= spline_.upper; ++iz) {
         const int z = periodic_index(map.center[2] + iz, mesh_.mesh[2]);
         const double wz = map.weights[2][static_cast<std::size_t>(iz - spline_.lower)];
@@ -853,11 +931,16 @@ class CpuClassicalBatchPlan final : public ClassicalBatchPlan {
             const int x = periodic_index(map.center[0] + ix, mesh_.mesh[0]);
             const double wx = map.weights[0][static_cast<std::size_t>(ix - spline_.lower)];
             density[mesh_index(x, y, z, mesh_.mesh[0], mesh_.mesh[1])] +=
-                charges[atom] * mesh_.delvolinv * wx * wy * wz;
+                charge * mesh_.delvolinv * wx * wy * wz;
           }
         }
       }
-    }
+    };
+    for (std::size_t atom = 0; atom < topology_.atom_count; ++atom)
+      deposit(sites[atom], charges[atom]);
+    if (extra_sites && extra_charges)
+      for (std::size_t site = 0; site < extra_sites->size(); ++site)
+        deposit((*extra_sites)[site], extra_charges[site]);
 
     dft3d(density, mesh_.mesh, false);
     const double scale_inverse = 1.0 / static_cast<double>(mesh_.count);
@@ -905,6 +988,12 @@ class CpuClassicalBatchPlan final : public ClassicalBatchPlan {
     for (std::size_t atom = 0; atom < topology_.atom_count; ++atom) {
       result.qsum += charges[atom];
       qsqsum += charges[atom] * charges[atom];
+    }
+    if (extra_sites && extra_charges) {
+      for (std::size_t site = 0; site < extra_sites->size(); ++site) {
+        result.qsum += extra_charges[site];
+        qsqsum += extra_charges[site] * extra_charges[site];
+      }
     }
     result.energy = (0.5 * mesh_.volume * raw_energy -
                      topology_.pppm.g_ewald * qsqsum * kInvSqrtPi -
@@ -955,6 +1044,40 @@ class CpuClassicalBatchPlan final : public ClassicalBatchPlan {
     }
   }
 
+  void interpolate_extra_pppm(const std::vector<Vec3> &extra_sites,
+                              const PppmSolve &solve, double *potential,
+                              double *efield) const {
+    if (!potential && !efield) return;
+    if (potential && solve.scalar_grid.size() != mesh_.count)
+      throw std::logic_error("PPPM scalar grid was not retained for extra sites");
+    for (std::size_t site = 0; site < extra_sites.size(); ++site) {
+      const Assignment map = assignment(extra_sites[site]);
+      double scalar_value = 0.0;
+      Vec3 electric{};
+      for (int iz = spline_.lower; iz <= spline_.upper; ++iz) {
+        const int z = periodic_index(map.center[2] + iz, mesh_.mesh[2]);
+        const double wz = map.weights[2][static_cast<std::size_t>(iz - spline_.lower)];
+        for (int iy = spline_.lower; iy <= spline_.upper; ++iy) {
+          const int y = periodic_index(map.center[1] + iy, mesh_.mesh[1]);
+          const double wy = map.weights[1][static_cast<std::size_t>(iy - spline_.lower)];
+          for (int ix = spline_.lower; ix <= spline_.upper; ++ix) {
+            const int x = periodic_index(map.center[0] + ix, mesh_.mesh[0]);
+            const double weight = wz * wy *
+                map.weights[0][static_cast<std::size_t>(ix - spline_.lower)];
+            const std::size_t index = mesh_index(x, y, z, mesh_.mesh[0], mesh_.mesh[1]);
+            if (potential) scalar_value += weight * solve.scalar_grid[index];
+            if (efield)
+              for (int dim = 0; dim < 3; ++dim)
+                electric[dim] -= weight * solve.gradient_grid[dim][index];
+          }
+        }
+      }
+      if (potential) potential[site] = scalar_value;
+      if (efield)
+        for (int dim = 0; dim < 3; ++dim) efield[3 * site + dim] = electric[dim];
+    }
+  }
+
   [[nodiscard]] PppmSolve combine_solves(const PppmSolve &mm,
                                          const PppmSolve &qm) const {
     PppmSolve full;
@@ -1001,7 +1124,9 @@ class CpuClassicalBatchPlan final : public ClassicalBatchPlan {
   std::vector<SpecialScale> scales_;
   bool active_ = false;
   std::size_t cached_batch_count_ = 0;
+  std::size_t cached_extra_site_count_ = 0;
   std::vector<FrameSites> cached_sites_;
+  std::vector<std::vector<Vec3>> cached_extra_sites_;
   std::vector<PppmSolve> mm_solve_;
   std::vector<double> cached_mm_charges_;
 };

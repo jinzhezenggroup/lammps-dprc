@@ -358,6 +358,70 @@ int run_test() {
         reference.mm_forces));
     CHECK(collectively_throws<std::invalid_argument>(
         [&] { broker.finish_qm({40, qm_charges.data(), qm_charges.size()}); }));
+
+    // Virtual QM/MM link-site gather/scatter parity and collective validation.
+    const std::vector<double> extra_pos = {
+        3.2 + 0.03 * static_cast<double>(rank), 3.1, 2.9,
+        6.4, 2.2 - 0.02 * static_cast<double>(rank), 5.1};
+    const std::vector<double> extra_q = {
+        0.16 + 0.01 * static_cast<double>(rank), -0.05};
+    if (size >= 2) {
+      // Mismatched extra_site_count across partitions must be rejected.
+      CHECK(collectively_throws<std::invalid_argument>([&] {
+        broker.begin_mm({49, positions.data(), positions.size(),
+                         mm_charges.data(), mm_charges.size(),
+                         rank == 0 ? 2u : 1u, extra_pos.data()});
+      }));
+      CHECK(!broker.has_active_mm_epoch());
+    }
+    broker.begin_mm({50, positions.data(), positions.size(), mm_charges.data(),
+                     mm_charges.size(), 2u, extra_pos.data()});
+    const DPRC::ClassicalMmResultView extra_mm = broker.mm_result();
+    CHECK(extra_mm.extra_site_count == 2u);
+    CHECK(extra_mm.extra_site_potential != nullptr);
+    CHECK(extra_mm.extra_site_efield != nullptr);
+    // Mismatched extra_site_count between begin_mm and finish_qm must fail.
+    CHECK(collectively_throws<std::invalid_argument>([&] {
+      broker.finish_qm({50, qm_charges.data(), qm_charges.size(), 1u,
+                        extra_q.data()});
+    }));
+    CHECK(broker.has_active_mm_epoch());
+    broker.finish_qm({50, qm_charges.data(), qm_charges.size(), 2u,
+                      extra_q.data()});
+    CHECK(!broker.has_active_mm_epoch());
+    // Compare broker extra-site outputs against an independent single-frame CPU plan.
+    {
+      DPRC::ClassicalPlanOptions ref_opts;
+      ref_opts.backend = DPRC::ClassicalBackend::CPU;
+      ref_opts.max_batch_count = 1;
+      auto ref_plan = DPRC::create_classical_batch_plan(topology, ref_opts);
+      std::vector<double> pf(3 * kAtoms), pot(kAtoms), ex_pot(2), ex_ef(6);
+      std::vector<double> pv(6), mv(6), qmf(3 * kAtoms), ff(3 * kAtoms),
+          qv(6), fv(6);
+      double lj = 0.0, coul = 0.0, me = 0.0, qe = 0.0, fe = 0.0;
+      ref_plan->begin_mm(
+          {1, positions.data(), mm_charges.data(), 2u, extra_pos.data()},
+          {1, pf.data(), &lj, &coul, pv.data(), &me, mv.data(), pot.data(),
+           nullptr, true, ex_pot.data(), ex_ef.data()});
+      ref_plan->finish_qm(
+          {1, qm_charges.data(), 2u, extra_q.data()},
+          {1, qmf.data(), ff.data(), &qe, &fe, qv.data(), fv.data()});
+      CHECK(vectors_near(
+          std::vector<double>(extra_mm.extra_site_potential,
+                              extra_mm.extra_site_potential + 2),
+          ex_pot));
+      CHECK(vectors_near(
+          std::vector<double>(extra_mm.extra_site_efield,
+                              extra_mm.extra_site_efield + 6),
+          ex_ef));
+      const DPRC::ClassicalQmResultView extra_qm = broker.qm_result();
+      CHECK(near(extra_qm.qm_pppm_energy, qe));
+      CHECK(near(extra_qm.full_pppm_energy, fe));
+      CHECK(vectors_near(
+          std::vector<double>(extra_qm.full_pppm_forces,
+                              extra_qm.full_pppm_forces + 3 * kAtoms),
+          ff));
+    }
   }
 
   if (size >= 2) {

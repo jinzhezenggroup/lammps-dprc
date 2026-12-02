@@ -23,6 +23,8 @@ struct ClassicalMmFrameView {
   std::size_t position_count = 0;
   const double *mm_charges = nullptr;
   std::size_t charge_count = 0;
+  std::size_t extra_site_count = 0;
+  const double *extra_site_positions = nullptr;
 };
 
 // Borrowed QM charge contribution for the epoch retained by begin_mm().
@@ -30,6 +32,8 @@ struct ClassicalQmFrameView {
   std::int64_t timestep = -1;
   const double *qm_charges = nullptr;
   std::size_t charge_count = 0;
+  std::size_t extra_site_count = 0;
+  const double *extra_site_charges = nullptr;
 };
 
 // One partition's successfully published real-space and MM reciprocal result.
@@ -46,6 +50,9 @@ struct ClassicalMmResultView {
   const double *mm_pppm_virial = nullptr;
   const double *mm_pppm_potential = nullptr;
   const double *mm_pppm_forces = nullptr;
+  std::size_t extra_site_count = 0;
+  const double *extra_site_potential = nullptr;
+  const double *extra_site_efield = nullptr;
 };
 
 // Select the mutually independent MM reciprocal publications needed by one
@@ -197,6 +204,18 @@ private:
   double candidate_coulomb_energy_ = 0.0;
   double mm_pppm_energy_ = 0.0;
   double candidate_mm_pppm_energy_ = 0.0;
+
+  // Virtual QM/MM link-site buffers (empty when no link atoms are active).
+  std::vector<double> gathered_extra_positions_;
+  std::vector<double> gathered_extra_charges_;
+  std::vector<double> root_extra_potential_;
+  std::vector<double> root_extra_efield_;
+  std::vector<double> mm_extra_potential_;
+  std::vector<double> candidate_mm_extra_potential_;
+  std::vector<double> mm_extra_efield_;
+  std::vector<double> candidate_mm_extra_efield_;
+  std::size_t mm_extra_site_count_ = 0;
+  std::size_t active_extra_site_count_ = 0;
 
   std::vector<double> qm_pppm_forces_;
   std::vector<double> candidate_qm_pppm_forces_;

@@ -27,7 +27,13 @@ class PPPMTIP4PDPRCBatched final : public PPPMTIP4PDPRC {
   double memory_usage() override;
 
   void compute_group_potential(double *, int, int, bool) override;
+  void set_extra_mm_sites(int, const double *) override;
   void project_last_solve_potential(double *, int) override;
+  void project_last_solve_potential_and_sites(double *, int, int,
+                                              const double *, double *,
+                                              double *) override;
+  void set_extra_qm_sites(int, const double *, const double *) override;
+  void clear_extra_qm_sites() noexcept override;
   void cache_last_solve_as_mm() override;
   void prepare_fused_full_solve() override;
   void commit_fused_full_solve(bigint, int, int, int) override;
@@ -97,6 +103,8 @@ class PPPMTIP4PDPRCBatched final : public PPPMTIP4PDPRC {
   std::int32_t stable_type_count_ = 0;
   std::vector<double> frame_positions_;
   std::vector<double> frame_charges_;
+  std::vector<double> extra_mm_positions_;
+  std::vector<double> extra_qm_charges_;
 
   bigint init_epoch_ = 0;
   bigint broker_epoch_ = -1;

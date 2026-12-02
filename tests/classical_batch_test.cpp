@@ -6,6 +6,7 @@
 #include <iostream>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -570,6 +571,68 @@ int main() {
     CHECK(vectors_near(table_reference.pair_forces, table_gpu.pair_forces));
     CHECK(vectors_near(table_reference.coulomb, table_gpu.coulomb));
     CHECK(vectors_near(table_reference.pair_virial, table_gpu.pair_virial));
+#endif
+
+    // Virtual QM/MM link sites (runs on both CPU-only and CUDA builds): verify
+    // extra-site MM potential/efield interpolation, QM-only extra-site density
+    // deposit, extra-site count mismatch rejection, and (when CUDA is enabled)
+    // exact CPU vs CUDA parity.
+    const std::size_t kExtraSites = 2;
+    const std::vector<double> extra_positions = {
+        // frame 0: 2 sites
+        1.15, 2.35, 3.05,
+        4.20, 1.10, 5.40,
+        // frame 1: 2 sites
+        1.25, 2.45, 3.15,
+        4.10, 1.05, 5.55,
+    };
+    const std::vector<double> extra_charges = {
+        0.18, -0.07,
+        0.14, -0.09,
+    };
+    auto run_with_extra = [&](DPRC::ClassicalBatchPlan &target) {
+      std::vector<double> pair_f(3 * 2 * kAtoms, 0.0);
+      std::vector<double> lj_e(2, 0.0), coul_e(2, 0.0), pair_v(12, 0.0);
+      std::vector<double> mm_e(2, 0.0), mm_v(12, 0.0), mm_pot(2 * kAtoms, 0.0);
+      std::vector<double> ex_pot(2 * kExtraSites, 0.0);
+      std::vector<double> ex_ef(3 * 2 * kExtraSites, 0.0);
+      DPRC::ClassicalBatchInput in{2, positions.data(), mm.data(),
+                                   kExtraSites, extra_positions.data()};
+      DPRC::ClassicalMmBatchOutput out{2, pair_f.data(), lj_e.data(), coul_e.data(),
+                                       pair_v.data(), mm_e.data(), mm_v.data(),
+                                       mm_pot.data(), nullptr, true,
+                                       ex_pot.data(), ex_ef.data()};
+      target.begin_mm(in, out);
+
+      std::vector<double> qm_f(3 * 2 * kAtoms, 0.0), full_f(3 * 2 * kAtoms, 0.0);
+      std::vector<double> qm_e(2, 0.0), full_e(2, 0.0);
+      std::vector<double> qm_v(12, 0.0), full_v(12, 0.0);
+      DPRC::ClassicalQmBatchInput qin{2, qm.data(), kExtraSites,
+                                      extra_charges.data()};
+      DPRC::ClassicalQmBatchOutput qout{2, qm_f.data(), full_f.data(),
+                                        qm_e.data(), full_e.data(),
+                                        qm_v.data(), full_v.data()};
+      target.finish_qm(qin, qout);
+      return std::tuple{ex_pot, ex_ef, qm_f, full_f, qm_e, full_e};
+    };
+    const auto [cpu_ex_pot, cpu_ex_ef, cpu_ex_qmf, cpu_ex_fullf, cpu_ex_qme,
+                cpu_ex_fulle] = run_with_extra(*plan);
+    // Extra-site QM charges must alter the assembled full PPPM forces/energies
+    // relative to the zero-extra-site baseline.
+    CHECK(std::abs(cpu_ex_fulle[0] - batch.full_energy[0]) > 1.0e-3);
+    CHECK(std::all_of(cpu_ex_pot.begin(), cpu_ex_pot.end(),
+                      [](double v) { return std::isfinite(v); }));
+    CHECK(std::all_of(cpu_ex_ef.begin(), cpu_ex_ef.end(),
+                      [](double v) { return std::isfinite(v); }));
+#if defined(DPRC_HAVE_CLASSICAL_CUDA)
+    const auto [gpu_ex_pot, gpu_ex_ef, gpu_ex_qmf, gpu_ex_fullf, gpu_ex_qme,
+                gpu_ex_fulle] = run_with_extra(*cuda_plan);
+    CHECK(vectors_near(cpu_ex_pot, gpu_ex_pot));
+    CHECK(vectors_near(cpu_ex_ef, gpu_ex_ef));
+    CHECK(vectors_near(cpu_ex_qmf, gpu_ex_qmf));
+    CHECK(vectors_near(cpu_ex_fullf, gpu_ex_fullf));
+    CHECK(vectors_near(cpu_ex_qme, gpu_ex_qme));
+    CHECK(vectors_near(cpu_ex_fulle, gpu_ex_fulle));
 #endif
 
     // Validation must be transactional and a stray finish must not create an

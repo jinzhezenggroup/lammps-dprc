@@ -792,6 +792,123 @@ __global__ void assign_density_kernel(const double3 *site_fractional,
   }
 }
 
+__global__ void assign_extra_density_kernel(const double3 *extra_fractional,
+                                            const double *extra_charges,
+                                            const double *coefficients,
+                                            cufftDoubleComplex *density,
+                                            std::size_t total_sites,
+                                            std::size_t sites_per_frame,
+                                            DeviceParameters parameters) {
+  const std::size_t global = blockIdx.x * blockDim.x + threadIdx.x;
+  if (global >= total_sites) return;
+  const int frame = static_cast<int>(global / sites_per_frame);
+  const double3 fractional = extra_fractional[global];
+  const double grid[3] = {fractional.x * parameters.nx,
+                          fractional.y * parameters.ny,
+                          fractional.z * parameters.nz};
+  int center[3];
+  double delta[3];
+  double weights[3][8]{};
+  for (int dim = 0; dim < 3; ++dim) {
+    center[dim] = static_cast<int>(grid[dim] + parameters.shift) - kGridOffset;
+    delta[dim] = center[dim] + parameters.shift_one - grid[dim];
+    for (int stencil = parameters.lower; stencil <= parameters.upper; ++stencil)
+      weights[dim][stencil - parameters.lower] =
+          spline_weight(coefficients, parameters, stencil, delta[dim]);
+  }
+  const std::size_t frame_grid =
+      static_cast<std::size_t>(frame) * parameters.nx * parameters.ny * parameters.nz;
+  const double charge = extra_charges[global] * parameters.delvolinv;
+  for (int iz = parameters.lower; iz <= parameters.upper; ++iz) {
+    const int z = periodic_index(center[2] + iz, parameters.nz);
+    for (int iy = parameters.lower; iy <= parameters.upper; ++iy) {
+      const int y = periodic_index(center[1] + iy, parameters.ny);
+      for (int ix = parameters.lower; ix <= parameters.upper; ++ix) {
+        const int x = periodic_index(center[0] + ix, parameters.nx);
+        const double value = charge * weights[0][ix - parameters.lower] *
+            weights[1][iy - parameters.lower] *
+            weights[2][iz - parameters.lower];
+        atomicAdd(&density[frame_grid + grid_index(x, y, z, parameters)].x, value);
+      }
+    }
+  }
+}
+
+__global__ void interpolate_extra_mm_kernel(
+    const double *extra_positions, double3 *extra_fractional,
+    const double *coefficients, const cufftDoubleComplex *mm_transforms,
+    double *extra_potential, double *extra_efield, std::size_t total_sites,
+    std::size_t sites_per_frame, std::size_t mesh_count, int fields_per_frame,
+    DeviceParameters parameters) {
+  const std::size_t global = blockIdx.x * blockDim.x + threadIdx.x;
+  if (global >= total_sites) return;
+  const int frame = static_cast<int>(global / sites_per_frame);
+  const std::size_t coordinate = 3 * global;
+  const double3 shifted =
+      make_double3(extra_positions[coordinate] - parameters.boxlo[0],
+                   extra_positions[coordinate + 1] - parameters.boxlo[1],
+                   extra_positions[coordinate + 2] - parameters.boxlo[2]);
+  const double3 fractional =
+      wrap_fractional(matrix_vector(parameters.hinv, shifted));
+  extra_fractional[global] = fractional;
+  if (!extra_potential && !extra_efield) return;
+
+  const double grid[3] = {fractional.x * parameters.nx,
+                          fractional.y * parameters.ny,
+                          fractional.z * parameters.nz};
+  int center[3];
+  double weights[3][8]{};
+  for (int dim = 0; dim < 3; ++dim) {
+    center[dim] = static_cast<int>(grid[dim] + parameters.shift) - kGridOffset;
+    const double delta = center[dim] + parameters.shift_one - grid[dim];
+    for (int stencil = parameters.lower; stencil <= parameters.upper; ++stencil)
+      weights[dim][stencil - parameters.lower] =
+          spline_weight(coefficients, parameters, stencil, delta);
+  }
+  double value = 0.0;
+  double3 electric = make_double3(0.0, 0.0, 0.0);
+  const int gradient_offset = fields_per_frame == 4 ? 1 : 0;
+  for (int iz = parameters.lower; iz <= parameters.upper; ++iz) {
+    const int z = periodic_index(center[2] + iz, parameters.nz);
+    for (int iy = parameters.lower; iy <= parameters.upper; ++iy) {
+      const int y = periodic_index(center[1] + iy, parameters.ny);
+      for (int ix = parameters.lower; ix <= parameters.upper; ++ix) {
+        const int x = periodic_index(center[0] + ix, parameters.nx);
+        const double weight = weights[0][ix - parameters.lower] *
+            weights[1][iy - parameters.lower] *
+            weights[2][iz - parameters.lower];
+        const std::size_t mesh = grid_index(x, y, z, parameters);
+        if (extra_potential)
+          value += weight *
+              mm_transforms[(fields_per_frame *
+                                 static_cast<std::size_t>(frame)) *
+                                mesh_count +
+                            mesh]
+                  .x;
+        if (extra_efield) {
+          double *components[3] = {&electric.x, &electric.y, &electric.z};
+          for (int dim = 0; dim < 3; ++dim) {
+            const double gradient =
+                mm_transforms[(fields_per_frame *
+                                   static_cast<std::size_t>(frame) +
+                               gradient_offset + dim) *
+                                      mesh_count +
+                                  mesh]
+                    .x;
+            *components[dim] -= weight * gradient;
+          }
+        }
+      }
+    }
+  }
+  if (extra_potential) extra_potential[global] = value;
+  if (extra_efield) {
+    extra_efield[coordinate] = electric.x;
+    extra_efield[coordinate + 1] = electric.y;
+    extra_efield[coordinate + 2] = electric.z;
+  }
+}
+
 __global__ void prepare_mm_spectrum_kernel(
     const cufftDoubleComplex *density, const double *green, const double *kvector,
     const double *virial_factor, cufftDoubleComplex *normalized,
@@ -1141,8 +1258,24 @@ class CudaClassicalBatchPlan final : public ClassicalBatchPlan {
     const bool rebuild_bins = neighbor_rebuild_required(input);
     const bool need_potential = output.mm_pppm_potential != nullptr;
     const bool need_forces = output.mm_pppm_forces != nullptr;
+    const std::size_t extra_total = input.batch_count * input.extra_site_count;
+    const bool need_extra_potential =
+        extra_total > 0 && output.extra_site_potential != nullptr;
+    const bool need_extra_efield =
+        extra_total > 0 && output.extra_site_efield != nullptr;
     const int mm_fields =
-        output.retain_for_qm ? 4 : (need_forces ? 3 : (need_potential ? 4 : 0));
+        (output.retain_for_qm || need_potential || need_extra_potential)
+            ? 4
+            : ((need_forces || need_extra_efield) ? 3 : 0);
+
+    if (extra_total > 0) {
+      ensure_extra_capacity(extra_total);
+      check_cuda(cudaMemcpyAsync(d_extra_positions_.get(),
+                                 input.extra_site_positions,
+                                 3 * extra_total * sizeof(double),
+                                 cudaMemcpyHostToDevice, stream_),
+                 "copy classical extra site positions");
+    }
 
     check_cuda(cudaMemcpyAsync(d_positions_.get(), input.positions,
                                coordinates * sizeof(double), cudaMemcpyHostToDevice,
@@ -1249,6 +1382,15 @@ class CudaClassicalBatchPlan final : public ClassicalBatchPlan {
           d_tip4p_sites_.get(), atoms, prepared_.mesh_count, mm_fields,
           parameters_);
       launch_check("interpolate_mm_kernel");
+      if (extra_total > 0) {
+        interpolate_extra_mm_kernel<<<blocks(extra_total), kThreads, 0, stream_>>>(
+            d_extra_positions_.get(), d_extra_fractional_.get(), d_spline_.get(),
+            d_mm_transforms_.get(),
+            need_extra_potential ? d_extra_potential_.get() : nullptr,
+            need_extra_efield ? d_extra_efield_.get() : nullptr, extra_total,
+            input.extra_site_count, prepared_.mesh_count, mm_fields, parameters_);
+        launch_check("interpolate_extra_mm_kernel");
+      }
     }
 
     compute_charge_moments(input.charges, input.batch_count, mm_qsum_host_,
@@ -1260,7 +1402,8 @@ class CudaClassicalBatchPlan final : public ClassicalBatchPlan {
     launch_check("finalize MM PPPM");
 
     stage_mm_outputs(input.batch_count, coordinates, atoms, need_potential,
-                     need_forces);
+                     need_forces, extra_total, need_extra_potential,
+                     need_extra_efield);
     check_cuda(cudaStreamSynchronize(stream_), "synchronize classical MM stage");
     if (rebuild_bins) {
       // Commit the host-side displacement epoch only after every device use of
@@ -1270,10 +1413,11 @@ class CudaClassicalBatchPlan final : public ClassicalBatchPlan {
       neighbor_batch_count_ = input.batch_count;
       neighbor_reference_valid_ = true;
     }
-    publish_mm(output, input.batch_count, coordinates, atoms);
+    publish_mm(output, input.batch_count, coordinates, atoms, extra_total);
     if (output.retain_for_qm) {
       active_ = true;
       cached_batch_count_ = input.batch_count;
+      cached_extra_site_count_ = input.extra_site_count;
       mm_transform_fields_ = mm_fields;
     } else {
       // Terminal pure-MM publication completes successfully at this point;
@@ -1288,6 +1432,9 @@ class CudaClassicalBatchPlan final : public ClassicalBatchPlan {
     if (!active_) throw std::logic_error("no classical CUDA MM epoch is active");
     if (input.batch_count != cached_batch_count_)
       throw std::invalid_argument("QM batch count does not match active CUDA MM epoch");
+    if (input.extra_site_count != cached_extra_site_count_)
+      throw std::invalid_argument(
+          "QM extra site count does not match active CUDA MM epoch");
     if (mm_transform_fields_ != 4)
       throw std::logic_error(
           "active CUDA MM epoch lacks retained QM/MM scalar/field transforms");
@@ -1295,11 +1442,18 @@ class CudaClassicalBatchPlan final : public ClassicalBatchPlan {
     const std::size_t atoms = input.batch_count * topology_.atom_count;
     const std::size_t coordinates = 3 * atoms;
     const std::size_t grid = input.batch_count * prepared_.mesh_count;
+    const std::size_t extra_total = input.batch_count * input.extra_site_count;
     FftPlans &fft = plans_for(input.batch_count);
 
     check_cuda(cudaMemcpyAsync(d_qm_charges_.get(), input.qm_charges,
                                atoms * sizeof(double), cudaMemcpyHostToDevice, stream_),
                "copy classical QM charges");
+    if (extra_total > 0) {
+      check_cuda(cudaMemcpyAsync(d_extra_charges_.get(), input.extra_site_charges,
+                                 extra_total * sizeof(double), cudaMemcpyHostToDevice,
+                                 stream_),
+                 "copy classical QM extra site charges");
+    }
     make_full_charges_kernel<<<blocks(atoms), kThreads, 0, stream_>>>(
         d_mm_charges_.get(), d_qm_charges_.get(), d_full_charges_.get(), atoms);
     launch_check("make_full_charges_kernel");
@@ -1317,6 +1471,12 @@ class CudaClassicalBatchPlan final : public ClassicalBatchPlan {
         d_site_fractional_.get(), d_qm_charges_.get(), d_spline_.get(),
         d_density_.get(), atoms, parameters_);
     launch_check("assign_density_kernel QM");
+    if (extra_total > 0) {
+      assign_extra_density_kernel<<<blocks(extra_total), kThreads, 0, stream_>>>(
+          d_extra_fractional_.get(), d_extra_charges_.get(), d_spline_.get(),
+          d_density_.get(), extra_total, input.extra_site_count, parameters_);
+      launch_check("assign_extra_density_kernel QM");
+    }
     check_cufft(cufftExecZ2Z(fft.forward, d_density_.get(), d_density_.get(),
                              CUFFT_FORWARD),
                 "cuFFT QM forward");
@@ -1354,6 +1514,16 @@ class CudaClassicalBatchPlan final : public ClassicalBatchPlan {
 
     compute_charge_moments(input.qm_charges, input.batch_count, qm_qsum_host_,
                            qm_qsq_host_);
+    if (input.extra_site_count > 0) {
+      for (std::size_t frame = 0; frame < input.batch_count; ++frame) {
+        for (std::size_t site = 0; site < input.extra_site_count; ++site) {
+          const double charge =
+              input.extra_site_charges[frame * input.extra_site_count + site];
+          qm_qsum_host_[frame] += charge;
+          qm_qsq_host_[frame] += charge * charge;
+        }
+      }
+    }
     copy_moments_to_device(qm_qsum_host_, qm_qsq_host_, d_qm_qsum_, d_qm_qsq_);
     finalize_subset_kernel<<<blocks(input.batch_count), kThreads, 0, stream_>>>(
         d_qm_raw_.get(), d_qm_qsum_.get(), d_qm_qsq_.get(), d_qm_energy_.get(),
@@ -1375,6 +1545,7 @@ class CudaClassicalBatchPlan final : public ClassicalBatchPlan {
   void cancel() noexcept override {
     active_ = false;
     cached_batch_count_ = 0;
+    cached_extra_site_count_ = 0;
     mm_transform_fields_ = 0;
   }
 
@@ -1740,9 +1911,22 @@ class CudaClassicalBatchPlan final : public ClassicalBatchPlan {
                "copy charge square sum");
   }
 
+  void ensure_extra_capacity(std::size_t total_sites) {
+    if (total_sites <= extra_capacity_) return;
+    d_extra_positions_.allocate(3 * total_sites, "extra site positions");
+    d_extra_fractional_.allocate(total_sites, "extra site fractional coordinates");
+    d_extra_charges_.allocate(total_sites, "extra site charges");
+    d_extra_potential_.allocate(total_sites, "extra site potentials");
+    d_extra_efield_.allocate(3 * total_sites, "extra site electric fields");
+    host_extra_potential_.allocate(total_sites);
+    host_extra_efield_.allocate(3 * total_sites);
+    extra_capacity_ = total_sites;
+  }
+
   void stage_mm_outputs(std::size_t batch, std::size_t coordinates,
                         std::size_t atoms, bool need_potential,
-                        bool need_forces) {
+                        bool need_forces, std::size_t extra_total,
+                        bool need_extra_potential, bool need_extra_efield) {
     check_cuda(cudaMemcpyAsync(host_pair_forces_.data(), d_pair_forces_.get(),
                                coordinates * sizeof(double), cudaMemcpyDeviceToHost,
                                stream_),
@@ -1761,6 +1945,17 @@ class CudaClassicalBatchPlan final : public ClassicalBatchPlan {
                                  coordinates * sizeof(double),
                                  cudaMemcpyDeviceToHost, stream_),
                  "download MM reciprocal forces");
+    if (need_extra_potential)
+      check_cuda(cudaMemcpyAsync(host_extra_potential_.data(),
+                                 d_extra_potential_.get(),
+                                 extra_total * sizeof(double),
+                                 cudaMemcpyDeviceToHost, stream_),
+                 "download MM extra site potential");
+    if (need_extra_efield)
+      check_cuda(cudaMemcpyAsync(host_extra_efield_.data(), d_extra_efield_.get(),
+                                 3 * extra_total * sizeof(double),
+                                 cudaMemcpyDeviceToHost, stream_),
+                 "download MM extra site electric field");
     check_cuda(cudaMemcpyAsync(host_mm_energy_.data(), d_mm_energy_.get(),
                                batch * sizeof(double), cudaMemcpyDeviceToHost, stream_),
                "download MM energy");
@@ -1771,7 +1966,8 @@ class CudaClassicalBatchPlan final : public ClassicalBatchPlan {
   }
 
   void publish_mm(const ClassicalMmBatchOutput &output, std::size_t batch,
-                  std::size_t coordinates, std::size_t atoms) const {
+                  std::size_t coordinates, std::size_t atoms,
+                  std::size_t extra_total) const {
     std::copy_n(host_pair_forces_.data(), coordinates, output.pair_forces);
     for (std::size_t frame = 0; frame < batch; ++frame) {
       output.lj_energy[frame] = host_pair_scalars_[8 * frame];
@@ -1785,6 +1981,12 @@ class CudaClassicalBatchPlan final : public ClassicalBatchPlan {
       std::copy_n(host_mm_potential_.data(), atoms, output.mm_pppm_potential);
     if (output.mm_pppm_forces)
       std::copy_n(host_mm_forces_.data(), coordinates, output.mm_pppm_forces);
+    if (extra_total > 0 && output.extra_site_potential)
+      std::copy_n(host_extra_potential_.data(), extra_total,
+                  output.extra_site_potential);
+    if (extra_total > 0 && output.extra_site_efield)
+      std::copy_n(host_extra_efield_.data(), 3 * extra_total,
+                  output.extra_site_efield);
   }
 
   void stage_qm_outputs(std::size_t batch, std::size_t coordinates) {
@@ -1845,6 +2047,17 @@ class CudaClassicalBatchPlan final : public ClassicalBatchPlan {
     for (std::size_t index = 0; index < charges; ++index)
       if (!std::isfinite(input.charges[index]))
         throw std::invalid_argument("classical CUDA MM charges must be finite");
+    if (input.extra_site_count > 0) {
+      if (!input.extra_site_positions)
+        throw std::invalid_argument(
+            "classical CUDA extra site positions must be non-null");
+      const std::size_t extra_coords =
+          3 * input.batch_count * input.extra_site_count;
+      for (std::size_t index = 0; index < extra_coords; ++index)
+        if (!std::isfinite(input.extra_site_positions[index]))
+          throw std::invalid_argument(
+              "classical CUDA extra site positions must be finite");
+    }
   }
 
   void validate_finish(const ClassicalQmBatchInput &input,
@@ -1859,6 +2072,17 @@ class CudaClassicalBatchPlan final : public ClassicalBatchPlan {
     for (std::size_t index = 0; index < charges; ++index)
       if (!std::isfinite(input.qm_charges[index]))
         throw std::invalid_argument("classical CUDA QM charges must be finite");
+    if (input.extra_site_count > 0) {
+      if (!input.extra_site_charges)
+        throw std::invalid_argument(
+            "classical CUDA QM extra site charges must be non-null");
+      const std::size_t extra_charges =
+          input.batch_count * input.extra_site_count;
+      for (std::size_t index = 0; index < extra_charges; ++index)
+        if (!std::isfinite(input.extra_site_charges[index]))
+          throw std::invalid_argument(
+              "classical CUDA QM extra site charges must be finite");
+    }
   }
 
   ClassicalTopology topology_;
@@ -1870,6 +2094,8 @@ class CudaClassicalBatchPlan final : public ClassicalBatchPlan {
   std::map<std::size_t, std::unique_ptr<FftPlans>> plans_;
   bool active_ = false;
   std::size_t cached_batch_count_ = 0;
+  std::size_t cached_extra_site_count_ = 0;
+  std::size_t extra_capacity_ = 0;
   int mm_transform_fields_ = 0;
   std::vector<double> mm_qsum_host_, mm_qsq_host_, qm_qsum_host_, qm_qsq_host_;
   // One conservative Verlet epoch is shared by the synchronized batch.  A
@@ -1911,11 +2137,14 @@ class CudaClassicalBatchPlan final : public ClassicalBatchPlan {
       d_reciprocal_partials_,
       d_mm_qsum_, d_mm_qsq_, d_qm_qsum_, d_qm_qsq_, d_mm_energy_, d_qm_energy_,
       d_full_energy_, d_mm_virial_, d_qm_virial_, d_full_virial_;
+  DeviceBuffer<double> d_extra_positions_, d_extra_charges_, d_extra_potential_,
+      d_extra_efield_;
+  DeviceBuffer<double3> d_extra_fractional_;
 
   PinnedBuffer<double> host_pair_forces_, host_mm_forces_, host_qm_forces_,
       host_full_forces_, host_pair_scalars_, host_mm_potential_, host_mm_energy_,
       host_qm_energy_, host_full_energy_, host_mm_virial_, host_qm_virial_,
-      host_full_virial_;
+      host_full_virial_, host_extra_potential_, host_extra_efield_;
   PinnedBuffer<std::uint64_t> host_verlet_total_;
 };
 
