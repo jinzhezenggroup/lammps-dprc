@@ -8,7 +8,6 @@
 #include "force.h"
 #include "group.h"
 #include "memory.h"
-#include "neigh_list.h"
 #include "neighbor.h"
 #include "update.h"
 #include "universe.h"
@@ -24,7 +23,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -222,6 +220,7 @@ void PairDPRCDeepMDBatch::coeff(int narg, char **arg) {
       setflag[i][j] = 1;
       scale_[i][j] = 1.0;
     }
+  invalidate_candidate_cache();
 }
 
 void PairDPRCDeepMDBatch::init_style() {
@@ -248,7 +247,11 @@ void PairDPRCDeepMDBatch::init_style() {
   if (update->whichflag == 1 &&
       utils::strmatch(update->integrate_style, "^respa"))
     error->all(FLERR, "dprc/deepmd/batch does not support r-RESPA");
-  neighbor->add_request(this, NeighConst::REQ_FULL);
+  // Do not request a full system-wide LAMMPS CPU neighbor list: every partition
+  // owns all local atoms (comm->nprocs == 1), and DPRc only needs atoms near
+  // center_group.  Avoiding REQ_FULL prevents ~O(N_total) CPU neighbor rebuilds
+  // that otherwise desynchronize batched multi-partition ranks.
+  invalidate_candidate_cache();
 }
 
 double PairDPRCDeepMDBatch::init_one(int i, int j) {
@@ -256,120 +259,390 @@ double PairDPRCDeepMDBatch::init_one(int i, int j) {
   return std::max(model_cutoff_, environment_cutoff_);
 }
 
-std::vector<unsigned char> PairDPRCDeepMDBatch::select_model_atoms() const {
-  const int nlocal = atom->nlocal;
-  const int nall = atom->nlocal + atom->nghost;
-  std::vector<unsigned char> is_center(static_cast<std::size_t>(nall), 0);
-  std::vector<unsigned char> selected(static_cast<std::size_t>(nall), 0);
-  int center_count = 0;
-  for (int atom_index = 0; atom_index < nall; ++atom_index) {
-    is_center[atom_index] =
-        (atom->mask[atom_index] & center_group_bit_) != 0;
-    if (atom_index < nlocal && is_center[atom_index]) {
-      ++center_count;
-      if (type_index_map_[atom->type[atom_index] - 1] < 0)
-        throw std::invalid_argument(
-            "center_group contains an atom mapped to NULL in pair_coeff");
+bool PairDPRCDeepMDBatch::BoxGeometry::same_box(
+    const BoxGeometry &other) const noexcept {
+  return triclinic == other.triclinic && periodic[0] == other.periodic[0] &&
+         periodic[1] == other.periodic[1] && periodic[2] == other.periodic[2] &&
+         h == other.h;
+}
+
+PairDPRCDeepMDBatch::BoxGeometry
+PairDPRCDeepMDBatch::current_box_geometry() const {
+  BoxGeometry box;
+  box.triclinic = domain->triclinic;
+  box.periodic[0] = domain->xperiodic;
+  box.periodic[1] = domain->yperiodic;
+  box.periodic[2] = domain->zperiodic;
+  // LAMMPS stores the upper-triangular restricted-triclinic cell in Voigt
+  // order: h = [xx, yy, zz, yz, xz, xy].
+  box.h[0] = domain->h[0];
+  box.h[1] = domain->h[1];
+  box.h[2] = domain->h[2];
+  box.h[3] = box.triclinic ? domain->h[3] : 0.0;
+  box.h[4] = box.triclinic ? domain->h[4] : 0.0;
+  box.h[5] = box.triclinic ? domain->h[5] : 0.0;
+
+  if (box.h[0] <= 0.0 || box.h[1] <= 0.0 || box.h[2] <= 0.0 ||
+      !std::isfinite(box.h[0]) || !std::isfinite(box.h[1]) ||
+      !std::isfinite(box.h[2]) || !std::isfinite(box.h[3]) ||
+      !std::isfinite(box.h[4]) || !std::isfinite(box.h[5]))
+    throw std::invalid_argument(
+        "canonical DPA4c graph requires a valid positive simulation cell");
+
+  box.inv00 = 1.0 / box.h[0];
+  box.inv11 = 1.0 / box.h[1];
+  box.inv22 = 1.0 / box.h[2];
+  if (box.triclinic) {
+    const double yz = box.h[3];
+    const double xz = box.h[4];
+    const double xy = box.h[5];
+    box.inv01 = -xy * box.inv00 * box.inv11;
+    box.inv12 = -yz * box.inv11 * box.inv22;
+    box.inv02 = (xy * yz - xz * box.h[1]) * box.inv00 * box.inv11 * box.inv22;
+    box.width[0] = 1.0 / std::sqrt(box.inv00 * box.inv00 +
+                                   box.inv01 * box.inv01 +
+                                   box.inv02 * box.inv02);
+    box.width[1] = 1.0 / std::sqrt(box.inv11 * box.inv11 +
+                                   box.inv12 * box.inv12);
+    box.width[2] = box.h[2];
+  } else {
+    box.width[0] = box.h[0];
+    box.width[1] = box.h[1];
+    box.width[2] = box.h[2];
+  }
+  return box;
+}
+
+void PairDPRCDeepMDBatch::invalidate_candidate_cache() const noexcept {
+  cache_valid_ = false;
+  cache_nlocal_ = 0;
+  cache_skin_ = 0.0;
+  cache_ref_tags_.clear();
+  cache_ref_x_.clear();
+  cache_centers_.clear();
+  cache_candidates_.clear();
+  cache_mol_candidates_.clear();
+}
+
+namespace {
+
+// Invoke `callback(dx, dy, dz)` for every periodic image of `xj` relative to
+// `xi` strictly within `cutoff`.  Handles arbitrary orthogonal, triclinic,
+// non-periodic, and small multi-image periodic boxes without relying on LAMMPS
+// ghost atoms or pair neighbor lists.
+template <class Box, class Callback>
+bool visit_periodic_images(const Box &box, const double *xi, const double *xj,
+                           bool same_atom, double cutoff, double cutoff_sq,
+                           bool throw_on_nonfinite, Callback &&callback) {
+  const double dx_raw = xj[0] - xi[0];
+  const double dy_raw = xj[1] - xi[1];
+  const double dz_raw = xj[2] - xi[2];
+  if (!std::isfinite(dx_raw) || !std::isfinite(dy_raw) ||
+      !std::isfinite(dz_raw)) {
+    if (throw_on_nonfinite)
+      throw std::invalid_argument(
+          "canonical DPA4c graph contains a non-finite displacement");
+    return false;
+  }
+
+  // Cauchy-Schwarz bound on integer lattice shifts after wrapping fractional
+  // coordinates into [-0.5, 0.5]: |s_k + n_k| < cutoff / width[k] implies
+  // |n_k| <= floor(cutoff / width[k] + 0.5).
+  const int max_nx =
+      box.periodic[0]
+          ? static_cast<int>(std::floor(cutoff / box.width[0] + 0.5 + 1.0e-9))
+          : 0;
+  const int max_ny =
+      box.periodic[1]
+          ? static_cast<int>(std::floor(cutoff / box.width[1] + 0.5 + 1.0e-9))
+          : 0;
+  const int max_nz =
+      box.periodic[2]
+          ? static_cast<int>(std::floor(cutoff / box.width[2] + 0.5 + 1.0e-9))
+          : 0;
+
+  // Fast path: large orthogonal box where at most the single minimum-image
+  // displacement can lie inside `cutoff`.
+  if (!box.triclinic && max_nx == 0 && max_ny == 0 && max_nz == 0) {
+    if (same_atom)
+      return false;
+    const double dx =
+        box.periodic[0] ? dx_raw - box.h[0] * std::nearbyint(dx_raw * box.inv00)
+                        : dx_raw;
+    const double dy =
+        box.periodic[1] ? dy_raw - box.h[1] * std::nearbyint(dy_raw * box.inv11)
+                        : dy_raw;
+    const double dz =
+        box.periodic[2] ? dz_raw - box.h[2] * std::nearbyint(dz_raw * box.inv22)
+                        : dz_raw;
+    if (dx * dx + dy * dy + dz * dz < cutoff_sq) {
+      callback(dx, dy, dz);
+      return true;
+    }
+    return false;
+  }
+
+  double s0 = box.inv00 * dx_raw + box.inv01 * dy_raw + box.inv02 * dz_raw;
+  double s1 = box.inv11 * dy_raw + box.inv12 * dz_raw;
+  double s2 = box.inv22 * dz_raw;
+  if (box.periodic[0])
+    s0 -= std::nearbyint(s0);
+  if (box.periodic[1])
+    s1 -= std::nearbyint(s1);
+  if (box.periodic[2])
+    s2 -= std::nearbyint(s2);
+
+  const double h0 = box.h[0];
+  const double h1 = box.h[1];
+  const double h2 = box.h[2];
+  const double yz = box.h[3];
+  const double xz = box.h[4];
+  const double xy = box.h[5];
+  const double d0x = h0 * s0 + xy * s1 + xz * s2;
+  const double d0y = h1 * s1 + yz * s2;
+  const double d0z = h2 * s2;
+
+  bool found = false;
+  for (int nz = -max_nz; nz <= max_nz; ++nz) {
+    const double dz = d0z + nz * h2;
+    const double base_y = d0y + nz * yz;
+    const double base_x = d0x + nz * xz;
+    for (int ny = -max_ny; ny <= max_ny; ++ny) {
+      const double dy = base_y + ny * h1;
+      const double dy2_dz2 = dy * dy + dz * dz;
+      if (dy2_dz2 >= cutoff_sq)
+        continue;
+      const double row_x = base_x + ny * xy;
+      for (int nx = -max_nx; nx <= max_nx; ++nx) {
+        if (same_atom && nx == 0 && ny == 0 && nz == 0)
+          continue;
+        const double dx = row_x + nx * h0;
+        if (dx * dx + dy2_dz2 < cutoff_sq) {
+          if (!callback(dx, dy, dz))
+            return true;
+          found = true;
+        }
+      }
     }
   }
-  if (center_count == 0)
+  return found;
+}
+
+template <class Box>
+double orthogonal_min_image_dist_sq(const Box &box, const double *xi,
+                                    const double *xj) noexcept {
+  double dx = xj[0] - xi[0];
+  double dy = xj[1] - xi[1];
+  double dz = xj[2] - xi[2];
+  if (box.periodic[0])
+    dx -= box.h[0] * std::nearbyint(dx * box.inv00);
+  if (box.periodic[1])
+    dy -= box.h[1] * std::nearbyint(dy * box.inv11);
+  if (box.periodic[2])
+    dz -= box.h[2] * std::nearbyint(dz * box.inv22);
+  return dx * dx + dy * dy + dz * dz;
+}
+
+}  // namespace
+
+void PairDPRCDeepMDBatch::refresh_candidate_cache(
+    const BoxGeometry &box) const {
+  const int nlocal = atom->nlocal;
+  const double target_skin = std::max(neighbor->skin, 1.0);
+  const double quarter_skin_sq = 0.25 * target_skin * target_skin;
+  double **x = atom->x;
+  tagint *tag = atom->tag;
+
+  bool need_rebuild = !cache_valid_ || cache_nlocal_ != nlocal ||
+                      !cache_box_.same_box(box) || cache_skin_ != target_skin;
+  if (!need_rebuild) {
+    for (int i = 0; i < nlocal; ++i) {
+      if (tag[i] != cache_ref_tags_[static_cast<std::size_t>(i)]) {
+        need_rebuild = true;
+        break;
+      }
+      const std::size_t off = 3u * static_cast<std::size_t>(i);
+      const double dx = x[i][0] - cache_ref_x_[off + 0];
+      const double dy = x[i][1] - cache_ref_x_[off + 1];
+      const double dz = x[i][2] - cache_ref_x_[off + 2];
+      const double d2 = dx * dx + dy * dy + dz * dz;
+      if (!std::isfinite(d2) || d2 > quarter_skin_sq) {
+        need_rebuild = true;
+        break;
+      }
+    }
+  }
+  if (!need_rebuild)
+    return;
+
+  cache_valid_ = false;
+  cache_nlocal_ = nlocal;
+  cache_skin_ = target_skin;
+  cache_box_ = box;
+  cache_ref_tags_.resize(static_cast<std::size_t>(nlocal));
+  cache_ref_x_.resize(3u * static_cast<std::size_t>(nlocal));
+  cache_centers_.clear();
+  cache_candidates_.clear();
+  cache_mol_candidates_.clear();
+
+  for (int i = 0; i < nlocal; ++i) {
+    cache_ref_tags_[static_cast<std::size_t>(i)] = tag[i];
+    const std::size_t off = 3u * static_cast<std::size_t>(i);
+    cache_ref_x_[off + 0] = x[i][0];
+    cache_ref_x_[off + 1] = x[i][1];
+    cache_ref_x_[off + 2] = x[i][2];
+    if ((atom->mask[i] & center_group_bit_) != 0)
+      cache_centers_.push_back(i);
+  }
+  if (cache_centers_.empty())
     throw std::invalid_argument("center_group is empty");
 
+  const double cand_cutoff = environment_cutoff_ + target_skin;
+  const double cand_cutoff_sq = cand_cutoff * cand_cutoff;
+
+  // On orthogonal boxes, minimum-image torus distance obeys the triangle
+  // inequality unconditionally.  Compute a bounding sphere around center[0] so
+  // distant solvent atoms can be rejected in a single O(1) distance check
+  // instead of testing every center atom.
+  bool use_bounding_sphere = !box.triclinic;
+  const double *anchor = x[cache_centers_[0]];
+  double sphere_cutoff_sq = 0.0;
+  if (use_bounding_sphere) {
+    if (!std::isfinite(anchor[0]) || !std::isfinite(anchor[1]) ||
+        !std::isfinite(anchor[2])) {
+      use_bounding_sphere = false;
+    } else {
+      double max_center_r2 = 0.0;
+      for (const int c : cache_centers_) {
+        const double r2 = orthogonal_min_image_dist_sq(box, anchor, x[c]);
+        if (!std::isfinite(r2)) {
+          use_bounding_sphere = false;
+          break;
+        }
+        if (r2 > max_center_r2)
+          max_center_r2 = r2;
+      }
+      if (use_bounding_sphere) {
+        const double sphere_r =
+            std::sqrt(max_center_r2) + cand_cutoff + 1.0e-6;
+        sphere_cutoff_sq = sphere_r * sphere_r;
+      }
+    }
+  }
+
+  for (int i = 0; i < nlocal; ++i) {
+    if ((atom->mask[i] & center_group_bit_) != 0)
+      continue;
+    if (type_index_map_[atom->type[i] - 1] < 0)
+      continue;
+    if (use_bounding_sphere) {
+      const double r2 = orthogonal_min_image_dist_sq(box, anchor, x[i]);
+      if (std::isfinite(r2) && r2 > sphere_cutoff_sq)
+        continue;
+    }
+    bool near_center = false;
+    for (const int c : cache_centers_) {
+      if (visit_periodic_images(
+              box, x[c], x[i], false, cand_cutoff, cand_cutoff_sq, false,
+              [](double, double, double) { return false; })) {
+        near_center = true;
+        break;
+      }
+    }
+    if (near_center)
+      cache_candidates_.push_back(i);
+  }
+
+  if (include_molecule_) {
+    std::vector<tagint> candidate_mols;
+    candidate_mols.reserve(cache_candidates_.size());
+    for (const int env : cache_candidates_) {
+      if (atom->molecule[env] > 0)
+        candidate_mols.push_back(atom->molecule[env]);
+    }
+    std::sort(candidate_mols.begin(), candidate_mols.end());
+    candidate_mols.erase(
+        std::unique(candidate_mols.begin(), candidate_mols.end()),
+        candidate_mols.end());
+    for (int i = 0; i < nlocal; ++i) {
+      if ((atom->mask[i] & center_group_bit_) != 0)
+        continue;
+      if (type_index_map_[atom->type[i] - 1] < 0)
+        continue;
+      if (std::binary_search(candidate_mols.begin(), candidate_mols.end(),
+                             atom->molecule[i]))
+        cache_mol_candidates_.push_back(i);
+    }
+  }
+
+  cache_valid_ = true;
+}
+
+std::vector<unsigned char>
+PairDPRCDeepMDBatch::select_model_atoms(const BoxGeometry &box) const {
+  refresh_candidate_cache(box);
+
+  const int nlocal = atom->nlocal;
+  std::vector<unsigned char> selected(static_cast<std::size_t>(nlocal), 0);
+  int selected_local = 0;
+  for (const int c : cache_centers_) {
+    if (type_index_map_[atom->type[c] - 1] < 0)
+      throw std::invalid_argument(
+          "center_group contains an atom mapped to NULL in pair_coeff");
+    selected[static_cast<std::size_t>(c)] = 1;
+    ++selected_local;
+  }
+
   const double cutoff_sq = environment_cutoff_ * environment_cutoff_;
+  double **x = atom->x;
   std::vector<tagint> selection_keys;
-  const auto select_environment = [&](int center, int environment,
-                                      bool minimum_image) {
-    if (is_center[environment] ||
-        type_index_map_[atom->type[environment] - 1] < 0)
-      return;
-    double dx = atom->x[environment][0] - atom->x[center][0];
-    double dy = atom->x[environment][1] - atom->x[center][1];
-    double dz = atom->x[environment][2] - atom->x[center][2];
-    if (minimum_image)
-      domain->minimum_image(FLERR, dx, dy, dz);
-    if (dx * dx + dy * dy + dz * dz >= cutoff_sq)
-      return;
+  if (include_molecule_)
+    selection_keys.reserve(cache_candidates_.size());
+
+  for (const int env : cache_candidates_) {
+    if (type_index_map_[atom->type[env] - 1] < 0)
+      continue;
+    bool in_cutoff = false;
+    for (const int c : cache_centers_) {
+      if (visit_periodic_images(
+              box, x[c], x[env], false, environment_cutoff_, cutoff_sq, false,
+              [](double, double, double) { return false; })) {
+        in_cutoff = true;
+        break;
+      }
+    }
+    if (!in_cutoff)
+      continue;
     if (include_molecule_) {
-      if (atom->molecule[environment] <= 0)
+      if (atom->molecule[env] <= 0)
         throw std::invalid_argument(
             "include_molecule yes requires positive molecule IDs for selected "
             "environment atoms");
-      selection_keys.push_back(atom->molecule[environment]);
-    } else {
-      selection_keys.push_back(atom->tag[environment]);
+      selection_keys.push_back(atom->molecule[env]);
+    } else if (!selected[static_cast<std::size_t>(env)]) {
+      selected[static_cast<std::size_t>(env)] = 1;
+      ++selected_local;
     }
-  };
-
-  for (int row = 0; row < list->inum; ++row) {
-    const int center = list->ilist[row];
-    if (!is_center[center])
-      continue;
-    const int neighbors = list->numneigh[center];
-    int *neighbor_atoms = list->firstneigh[center];
-    for (int slot = 0; slot < neighbors; ++slot)
-      select_environment(center, neighbor_atoms[slot] & NEIGHMASK, false);
   }
 
-  // special_bonds can remove a bonded environment atom from the pair list.
-  // Recover those bounded topology entries so compact membership does not
-  // depend on the classical force-field exclusion factors.
-  if (atom->molecular != Atom::ATOMIC && atom->special && atom->nspecial) {
-    std::unordered_map<tagint, int> by_tag;
-    const auto find_by_tag = [&](tagint tag) {
-      if (by_tag.empty()) {
-        by_tag.reserve(static_cast<std::size_t>(nall));
-        for (int index = 0; index < nall; ++index)
-          by_tag.emplace(atom->tag[index], index);
-      }
-      const auto found = by_tag.find(tag);
-      return found == by_tag.end() ? -1 : found->second;
-    };
-    for (int center = 0; center < nlocal; ++center) {
-      if (!is_center[center])
+  if (include_molecule_ && !selection_keys.empty()) {
+    std::sort(selection_keys.begin(), selection_keys.end());
+    selection_keys.erase(
+        std::unique(selection_keys.begin(), selection_keys.end()),
+        selection_keys.end());
+    for (const int index : cache_mol_candidates_) {
+      if (type_index_map_[atom->type[index] - 1] < 0)
         continue;
-      for (int level = 1; level <= 3; ++level) {
-        if (force->special_lj[level] != 0.0 ||
-            force->special_coul[level] != 0.0)
-          continue;
-        const int begin = level == 1 ? 0 : atom->nspecial[center][level - 2];
-        const int end = atom->nspecial[center][level - 1];
-        for (int slot = begin; slot < end; ++slot) {
-          const int environment = find_by_tag(atom->special[center][slot]);
-          if (environment >= 0)
-            select_environment(center, environment, true);
+      if (std::binary_search(selection_keys.begin(), selection_keys.end(),
+                             atom->molecule[index])) {
+        if (!selected[static_cast<std::size_t>(index)]) {
+          selected[static_cast<std::size_t>(index)] = 1;
+          ++selected_local;
         }
       }
     }
   }
 
-  std::sort(selection_keys.begin(), selection_keys.end());
-  selection_keys.erase(
-      std::unique(selection_keys.begin(), selection_keys.end()),
-      selection_keys.end());
-  int selected_local = 0;
-  for (int index = 0; index < nall; ++index) {
-    const tagint key =
-        include_molecule_ ? atom->molecule[index] : atom->tag[index];
-    const bool environment =
-        std::binary_search(selection_keys.begin(), selection_keys.end(), key);
-    const bool active = type_index_map_[atom->type[index] - 1] >= 0 &&
-                        (is_center[index] || environment);
-    selected[index] = active;
-    if (index < nlocal && active)
-      ++selected_local;
-  }
-  if (!include_molecule_) {
-    for (int index = nlocal; index < nall; ++index) {
-      const int owner = atom->map(atom->tag[index]);
-      if (owner >= 0 && selected[index])
-        selected[owner] = 1;
-    }
-    for (int index = nlocal; index < nall; ++index) {
-      const int owner = atom->map(atom->tag[index]);
-      if (owner >= 0 && selected[owner])
-        selected[index] = 1;
-    }
-  }
   if (selected_local == 0)
     throw std::invalid_argument("compact DeePMD selection contains no atoms");
   return selected;
@@ -378,15 +651,14 @@ std::vector<unsigned char> PairDPRCDeepMDBatch::select_model_atoms() const {
 void PairDPRCDeepMDBatch::build_compact_graph(
     DPRC::DeepmdCanonicalGraph &graph,
     std::vector<int> &node_to_atom) const {
+  const BoxGeometry box = current_box_geometry();
   const int nlocal = atom->nlocal;
-  const int nall = atom->nlocal + atom->nghost;
-  const std::vector<unsigned char> selected = select_model_atoms();
-  std::vector<int> atom_to_node(static_cast<std::size_t>(nlocal), -1);
+  const std::vector<unsigned char> selected = select_model_atoms(box);
   node_to_atom.clear();
   graph = DPRC::DeepmdCanonicalGraph{};
   graph.timestep = update->ntimestep;
   for (int index = 0; index < nlocal; ++index) {
-    if (!selected[index])
+    if (!selected[static_cast<std::size_t>(index)])
       continue;
     node_to_atom.push_back(index);
   }
@@ -396,109 +668,72 @@ void PairDPRCDeepMDBatch::build_compact_graph(
   std::sort(node_to_atom.begin(), node_to_atom.end(), [&](int left, int right) {
     return atom->tag[left] < atom->tag[right];
   });
+
+  std::vector<std::size_t> center_nodes;
+  center_nodes.reserve(cache_centers_.size());
+  double **x = atom->x;
   for (std::size_t node = 0; node < node_to_atom.size(); ++node) {
     const int index = node_to_atom[node];
-    atom_to_node[index] = static_cast<int>(node);
+    if (!std::isfinite(x[index][0]) || !std::isfinite(x[index][1]) ||
+        !std::isfinite(x[index][2]))
+      throw std::invalid_argument(
+          "canonical DPA4c graph contains a non-finite displacement");
     graph.atom_types.push_back(type_index_map_[atom->type[index] - 1]);
+    if ((atom->mask[index] & center_group_bit_) != 0)
+      center_nodes.push_back(node);
   }
 
   const double cutoff_sq = model_cutoff_ * model_cutoff_;
+  const double inv_distance_unit = 1.0 / distance_unit_factor_;
   std::vector<std::uint32_t> source_counts(node_to_atom.size(), 0);
   graph.destination_row_ptr.reserve(node_to_atom.size() + 1);
   graph.destination_row_ptr.push_back(0);
+
+  struct PendingEdge {
+    DPRC::CanonicalEdgeOrderKey key;
+  };
+  std::vector<PendingEdge> pending;
   for (std::size_t node = 0; node < node_to_atom.size(); ++node) {
-    struct PendingEdge {
-      DPRC::CanonicalEdgeOrderKey key;
-    };
-    std::vector<PendingEdge> pending;
+    pending.clear();
     const int center = node_to_atom[node];
-    const int neighbors = list->numneigh[center];
-    int *neighbor_atoms = list->firstneigh[center];
-    pending.reserve(static_cast<std::size_t>(neighbors));
-    for (int slot = 0; slot < neighbors; ++slot) {
-      const int candidate = neighbor_atoms[slot] & NEIGHMASK;
-      const int owner =
-          candidate < nlocal ? candidate : atom->map(atom->tag[candidate]);
-      if (owner < 0 || owner >= nlocal || !selected[owner])
-        continue;
-      const int source_node = atom_to_node[owner];
-      if (source_node < 0)
-        continue;
-      const bool destination_is_center =
-          (atom->mask[center] & center_group_bit_) != 0;
+    const bool destination_is_center =
+        (atom->mask[center] & center_group_bit_) != 0;
+
+    auto collect_from = [&](std::size_t source_node) {
+      const int owner = node_to_atom[source_node];
       const bool source_is_center =
           (atom->mask[owner] & center_group_bit_) != 0;
       if (!DPRC::keep_dprc_canonical_edge(destination_is_center,
                                           source_is_center))
-        continue;
-      const double dx = atom->x[candidate][0] - atom->x[center][0];
-      const double dy = atom->x[candidate][1] - atom->x[center][1];
-      const double dz = atom->x[candidate][2] - atom->x[center][2];
-      if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz))
-        throw std::invalid_argument(
-            "canonical DPA4c graph contains a non-finite displacement");
-      if (dx * dx + dy * dy + dz * dz >= cutoff_sq)
-        continue;
-      pending.push_back({{static_cast<std::int64_t>(atom->tag[owner]),
-                          static_cast<std::uint32_t>(source_node),
-                          static_cast<float>(dx / distance_unit_factor_),
-                          static_cast<float>(dy / distance_unit_factor_),
-                          static_cast<float>(dz / distance_unit_factor_)}});
+        return;
+      const std::int64_t owner_tag = static_cast<std::int64_t>(atom->tag[owner]);
+      const std::uint32_t source_u32 = static_cast<std::uint32_t>(source_node);
+      visit_periodic_images(
+          box, x[center], x[owner], center == owner, model_cutoff_, cutoff_sq,
+          true, [&](double dx, double dy, double dz) {
+            pending.push_back(
+                {{owner_tag, source_u32,
+                  static_cast<float>(dx * inv_distance_unit),
+                  static_cast<float>(dy * inv_distance_unit),
+                  static_cast<float>(dz * inv_distance_unit)}});
+            return true;
+          });
+    };
+
+    // Because DPRc drops MM--MM edges (keep_dprc_canonical_edge requires at
+    // least one center endpoint), environment destinations only need to inspect
+    // center sources, while center destinations inspect all selected nodes.
+    // Scanning local atoms directly also includes all bonded pairs regardless
+    // of special_bonds weights without omitting or duplicating edges.
+    if (destination_is_center) {
+      for (std::size_t source_node = 0; source_node < node_to_atom.size();
+           ++source_node)
+        collect_from(source_node);
+    } else {
+      for (const std::size_t source_node : center_nodes)
+        collect_from(source_node);
     }
-    // Recover bonded pairs omitted from the pair neighbor list by zero
-    // special_bonds weights (for example covalent QM--QM and QM--MM 1-2 and
-    // 1-3 pairs under special_bonds amber), matching select_model_atoms().
-    // Deduplicate against already collected edges because KSpace-enabled pair
-    // styles retain SBBITS-tagged 1-2/1-3 entries in list->firstneigh, and
-    // small covalent rings may list a partner at more than one bond level.
-    if (atom->molecular != Atom::ATOMIC && atom->special && atom->nspecial) {
-      const bool destination_is_center =
-          (atom->mask[center] & center_group_bit_) != 0;
-      for (int level = 1; level <= 3; ++level) {
-        if (force->special_lj[level] != 0.0 ||
-            force->special_coul[level] != 0.0)
-          continue;
-        const int begin = level == 1 ? 0 : atom->nspecial[center][level - 2];
-        const int end = atom->nspecial[center][level - 1];
-        for (int slot = begin; slot < end; ++slot) {
-          const tagint tag = atom->special[center][slot];
-          const int owner = atom->map(tag);
-          if (owner < 0 || owner >= nlocal || !selected[owner])
-            continue;
-          const int source_node = atom_to_node[owner];
-          if (source_node < 0)
-            continue;
-          const bool source_is_center =
-              (atom->mask[owner] & center_group_bit_) != 0;
-          if (!DPRC::keep_dprc_canonical_edge(destination_is_center,
-                                              source_is_center))
-            continue;
-          double dx = atom->x[owner][0] - atom->x[center][0];
-          double dy = atom->x[owner][1] - atom->x[center][1];
-          double dz = atom->x[owner][2] - atom->x[center][2];
-          domain->minimum_image(FLERR, dx, dy, dz);
-          if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz))
-            throw std::invalid_argument(
-                "canonical DPA4c graph contains a non-finite displacement");
-          if (dx * dx + dy * dy + dz * dz >= cutoff_sq)
-            continue;
-          const DPRC::CanonicalEdgeOrderKey candidate_key{
-              static_cast<std::int64_t>(atom->tag[owner]),
-              static_cast<std::uint32_t>(source_node),
-              static_cast<float>(dx / distance_unit_factor_),
-              static_cast<float>(dy / distance_unit_factor_),
-              static_cast<float>(dz / distance_unit_factor_)};
-          const bool duplicate = std::any_of(
-              pending.begin(), pending.end(), [&](const PendingEdge &existing) {
-                return DPRC::canonical_edge_duplicate(existing.key,
-                                                      candidate_key);
-              });
-          if (duplicate)
-            continue;
-          pending.push_back({candidate_key});
-        }
-      }
-    }
+
     std::sort(pending.begin(), pending.end(),
               [](const PendingEdge &left, const PendingEdge &right) {
                 return DPRC::canonical_edge_order_less(left.key, right.key);
@@ -529,7 +764,6 @@ void PairDPRCDeepMDBatch::build_compact_graph(
     const std::uint32_t source = graph.sources[edge];
     graph.source_order[cursor[source]++] = static_cast<std::uint32_t>(edge);
   }
-  (void)nall;
 }
 
 void PairDPRCDeepMDBatch::check_collective_build_status(

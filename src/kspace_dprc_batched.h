@@ -81,9 +81,10 @@ class PPPMTIP4PDPRCBatched final : public PPPMTIP4PDPRC {
   void build_stable_atom_order();
   [[nodiscard]] bool refresh_stable_local_indices() const;
   void append_special_pairs(DPRC::ClassicalTopology &) const;
-  void validate_fixed_state() const;
+  void validate_fixed_state(bool allow_topology_audit = true) const;
   void pack_frame(std::vector<double> &positions,
                   std::vector<double> &charges) const;
+  void pack_charges(std::vector<double> &charges) const;
   void publish_forces(const double *) const;
   void publish_kspace(const double *forces, double published_energy,
                       const double *published_virial, int eflag, int vflag);
@@ -99,6 +100,14 @@ class PPPMTIP4PDPRCBatched final : public PPPMTIP4PDPRC {
   mutable std::vector<int> stable_local_indices_;
   std::vector<std::int32_t> stable_atom_types_;
   std::vector<DPRC::SpecialPair> stable_special_pairs_;
+  // Fast-path snapshot of raw per-slot nspecial/special arrays and weights so
+  // neighbor-rebuild topology audits avoid rebuilding an O(N log N) std::map
+  // when the underlying bonded topology is byte-identical.
+  std::array<double, 4> stable_special_lj_{};
+  std::array<double, 4> stable_special_coul_{};
+  bool stable_has_special_arrays_ = false;
+  std::vector<std::array<int, 3>> stable_nspecial_;
+  std::vector<tagint> stable_special_flat_;
   DPRC::RestrictedTriclinicCell stable_cell_{};
   std::int32_t stable_type_count_ = 0;
   std::vector<double> frame_positions_;

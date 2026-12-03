@@ -45,6 +45,15 @@ struct PreparedClassicalData {
 [[nodiscard]] PreparedClassicalData
 prepare_classical_data(const ClassicalTopology &topology);
 
+// Best-effort CUDA page-locking for caller-owned host buffers (such as the MPI
+// shared-memory window in ClassicalPartitionBroker).  Returns true when the
+// region is registered and must later be released with
+// unpin_classical_host_memory().  CPU-only builds return false.
+[[nodiscard]] bool try_pin_classical_host_memory(void *pointer,
+                                                 std::size_t bytes,
+                                                 int cuda_device) noexcept;
+void unpin_classical_host_memory(void *pointer, int cuda_device) noexcept;
+
 }  // namespace DPRC
 
 #endif
