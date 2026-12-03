@@ -1335,4 +1335,12 @@ create_classical_batch_plan(const ClassicalTopology &topology,
 #endif
 }
 
+#if !defined(DPRC_HAVE_CLASSICAL_CUDA)
+bool try_pin_classical_host_memory(void *, std::size_t, int) noexcept {
+  return false;
+}
+
+void unpin_classical_host_memory(void *, int) noexcept {}
+#endif
+
 }  // namespace DPRC

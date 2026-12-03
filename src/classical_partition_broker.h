@@ -168,6 +168,9 @@ private:
   // directly into the same block.  Barriers provide the transaction boundary
   // without copying the large frames through MPI_Gather/MPI_Scatter.
   double *shared_base_ = nullptr;
+  std::size_t shared_bytes_ = 0;
+  bool shared_memory_pinned_ = false;
+  int pinned_cuda_device_ = -1;
   double *gathered_positions_ = nullptr;
   double *gathered_mm_charges_ = nullptr;
   double *gathered_qm_charges_ = nullptr;

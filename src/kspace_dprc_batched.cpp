@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -329,6 +330,36 @@ void PPPMTIP4PDPRCBatched::build_broker() {
   stable_special_pairs_ = topology.special_pairs;
   stable_cell_ = topology.cell;
   stable_type_count_ = topology.type_count;
+  for (int level = 0; level < 4; ++level) {
+    stable_special_lj_[static_cast<std::size_t>(level)] =
+        force->special_lj[level];
+    stable_special_coul_[static_cast<std::size_t>(level)] =
+        force->special_coul[level];
+  }
+  stable_has_special_arrays_ = (atom->nspecial != nullptr && atom->special != nullptr);
+  stable_nspecial_.clear();
+  stable_special_flat_.clear();
+  if (stable_has_special_arrays_) {
+    stable_nspecial_.resize(stable_tags_.size());
+    std::size_t total_entries = 0;
+    for (std::size_t slot = 0; slot < stable_tags_.size(); ++slot) {
+      const int index = atom_index_for_slot(slot);
+      const int n0 = atom->nspecial[index][0];
+      const int n1 = atom->nspecial[index][1];
+      const int n2 = atom->nspecial[index][2];
+      stable_nspecial_[slot] = {n0, n1, n2};
+      if (n2 > 0) total_entries += static_cast<std::size_t>(n2);
+    }
+    stable_special_flat_.reserve(total_entries);
+    for (std::size_t slot = 0; slot < stable_tags_.size(); ++slot) {
+      const int index = atom_index_for_slot(slot);
+      const int n2 = stable_nspecial_[slot][2];
+      if (n2 > 0)
+        stable_special_flat_.insert(stable_special_flat_.end(),
+                                    atom->special[index],
+                                    atom->special[index] + n2);
+    }
+  }
 
   frame_positions_.resize(3u * topology.atom_count);
   frame_charges_.resize(topology.atom_count);
@@ -356,7 +387,7 @@ int PPPMTIP4PDPRCBatched::atom_index_for_slot(std::size_t slot) const {
   return index;
 }
 
-void PPPMTIP4PDPRCBatched::validate_fixed_state() const {
+void PPPMTIP4PDPRCBatched::validate_fixed_state(bool allow_topology_audit) const {
   std::array<int, 4> local{};
   local[0] = atom->natoms == static_cast<bigint>(stable_tags_.size()) &&
           atom->nlocal == static_cast<int>(stable_tags_.size()) &&
@@ -368,8 +399,9 @@ void PPPMTIP4PDPRCBatched::validate_fixed_state() const {
   // identity, type, or bonded special topology.  Reconstructing the complete
   // canonical special-pair map on every force call was therefore redundant
   // O(N log N) work.  Keep the cheap count/cell checks on every call and run
-  // the full immutable-topology audit at each neighbor rebuild boundary.
-  const bool audit_topology = neighbor->ago == 0;
+  // the full immutable-topology audit once at each neighbor rebuild boundary
+  // (in begin_mm, not repeated again on the same step in finish_qm).
+  const bool audit_topology = allow_topology_audit && neighbor->ago == 0;
   bool tags_and_types_match = true;
   if (audit_topology) {
     tags_and_types_match = refresh_stable_local_indices();
@@ -404,18 +436,57 @@ void PPPMTIP4PDPRCBatched::validate_fixed_state() const {
     if (!tags_and_types_match) {
       special_pairs_match = false;
     } else {
-      DPRC::ClassicalTopology current;
-      append_special_pairs(current);
-      special_pairs_match =
-          current.special_pairs.size() == stable_special_pairs_.size();
-      for (std::size_t index = 0;
-           special_pairs_match && index < stable_special_pairs_.size(); ++index) {
-        const auto &expected = stable_special_pairs_[index];
-        const auto &actual = current.special_pairs[index];
+      // Fast O(N) byte-comparison against the raw per-slot special-bond
+      // snapshot.  If all weights and raw per-atom special arrays are
+      // unchanged, the canonical special-pair table is guaranteed identical;
+      // otherwise fall back to full canonical comparison.
+      bool raw_special_identical =
+          (stable_has_special_arrays_ ==
+           (atom->nspecial != nullptr && atom->special != nullptr));
+      for (int level = 1; raw_special_identical && level <= 3; ++level) {
+        if (force->special_lj[level] !=
+                stable_special_lj_[static_cast<std::size_t>(level)] ||
+            force->special_coul[level] !=
+                stable_special_coul_[static_cast<std::size_t>(level)])
+          raw_special_identical = false;
+      }
+      if (raw_special_identical && stable_has_special_arrays_) {
+        std::size_t offset = 0;
+        for (std::size_t slot = 0; slot < stable_tags_.size(); ++slot) {
+          const int index = atom_index_for_slot(slot);
+          const auto &expected_n = stable_nspecial_[slot];
+          if (atom->nspecial[index][0] != expected_n[0] ||
+              atom->nspecial[index][1] != expected_n[1] ||
+              atom->nspecial[index][2] != expected_n[2]) {
+            raw_special_identical = false;
+            break;
+          }
+          const int n2 = expected_n[2];
+          if (n2 > 0 &&
+              std::memcmp(atom->special[index],
+                          stable_special_flat_.data() + offset,
+                          static_cast<std::size_t>(n2) * sizeof(tagint)) != 0) {
+            raw_special_identical = false;
+            break;
+          }
+          if (n2 > 0) offset += static_cast<std::size_t>(n2);
+        }
+      }
+      if (!raw_special_identical) {
+        DPRC::ClassicalTopology current;
+        append_special_pairs(current);
         special_pairs_match =
-            actual.atom1 == expected.atom1 && actual.atom2 == expected.atom2 &&
-            actual.lj_scale == expected.lj_scale &&
-            actual.coulomb_scale == expected.coulomb_scale;
+            current.special_pairs.size() == stable_special_pairs_.size();
+        for (std::size_t index = 0;
+             special_pairs_match && index < stable_special_pairs_.size();
+             ++index) {
+          const auto &expected = stable_special_pairs_[index];
+          const auto &actual = current.special_pairs[index];
+          special_pairs_match =
+              actual.atom1 == expected.atom1 && actual.atom2 == expected.atom2 &&
+              actual.lj_scale == expected.lj_scale &&
+              actual.coulomb_scale == expected.coulomb_scale;
+        }
       }
     }
   }
@@ -447,7 +518,7 @@ void PPPMTIP4PDPRCBatched::validate_fixed_state() const {
 
 void PPPMTIP4PDPRCBatched::pack_frame(std::vector<double> &positions,
                                      std::vector<double> &charges) const {
-  validate_fixed_state();
+  validate_fixed_state(true);
   if (positions.size() != 3u * stable_tags_.size() ||
       charges.size() != stable_tags_.size())
     error->all(FLERR, "Batched classical frame storage has invalid extent");
@@ -456,6 +527,16 @@ void PPPMTIP4PDPRCBatched::pack_frame(std::vector<double> &positions,
     for (int dim = 0; dim < 3; ++dim)
       positions[3u * slot + static_cast<std::size_t>(dim)] =
           atom->x[index][dim];
+    charges[slot] = atom->q[index];
+  }
+}
+
+void PPPMTIP4PDPRCBatched::pack_charges(std::vector<double> &charges) const {
+  validate_fixed_state(false);
+  if (charges.size() != stable_tags_.size())
+    error->all(FLERR, "Batched classical charge storage has invalid extent");
+  for (std::size_t slot = 0; slot < stable_tags_.size(); ++slot) {
+    const int index = atom_index_for_slot(slot);
     charges[slot] = atom->q[index];
   }
 }
@@ -542,7 +623,7 @@ void PPPMTIP4PDPRCBatched::compute(int eflag, int vflag) {
     }
 
     if (stage_ == CaptureStage::MmCached) {
-      pack_frame(frame_positions_, frame_charges_);
+      pack_charges(frame_charges_);
       const std::size_t extra_sites = extra_qm_charges_.size();
       broker_->finish_qm({static_cast<std::int64_t>(update->ntimestep),
                           frame_charges_.data(), frame_charges_.size(),

@@ -1,4 +1,5 @@
 #include "classical_partition_broker.h"
+#include "classical_batch_internal.h"
 
 #include <algorithm>
 #include <cmath>
@@ -199,6 +200,10 @@ ClassicalPartitionBroker::ClassicalPartitionBroker(
     check_mpi(MPI_Comm_size(communicator_, &size_), "MPI_Comm_size");
     initialize_collective(options);
   } catch (...) {
+    if (shared_memory_pinned_ && shared_base_) {
+      unpin_classical_host_memory(shared_base_, pinned_cuda_device_);
+      shared_memory_pinned_ = false;
+    }
     if (shared_window_locked_)
       MPI_Win_unlock_all(shared_window_);
     if (shared_window_ != MPI_WIN_NULL)
@@ -213,6 +218,10 @@ ClassicalPartitionBroker::ClassicalPartitionBroker(
 
 ClassicalPartitionBroker::~ClassicalPartitionBroker() {
   plan_.reset();
+  if (shared_memory_pinned_ && shared_base_) {
+    unpin_classical_host_memory(shared_base_, pinned_cuda_device_);
+    shared_memory_pinned_ = false;
+  }
   int initialized = 0;
   MPI_Initialized(&initialized);
   if (!initialized || communicator_ == MPI_COMM_NULL)
@@ -372,6 +381,7 @@ void ClassicalPartitionBroker::initialize_shared_storage() {
             "MPI_Win_lock_all classical storage");
   shared_window_locked_ = true;
   shared_base_ = static_cast<double *>(root_base);
+  shared_bytes_ = static_cast<std::size_t>(bytes);
   gathered_positions_ = shared_base_ + positions_offset;
   gathered_mm_charges_ = shared_base_ + mm_charges_offset;
   gathered_qm_charges_ = shared_base_ + qm_charges_offset;
@@ -483,6 +493,15 @@ void ClassicalPartitionBroker::initialize_collective(
   broadcast_root_error(root_error, diagnostic);
   if (root_error != ErrorKind::None)
     throw_error(root_error, diagnostic);
+  // Best-effort CUDA page-locking of the contiguous MPI shared-memory block on
+  // the GPU-owning root enables direct DMA H2D/D2H transfers without an extra
+  // host staging bounce copy.  Falls back cleanly if registration is disallowed.
+  if (rank_ == kBrokerRoot && options.backend == ClassicalBackend::CUDA &&
+      shared_base_ && shared_bytes_ > 0) {
+    pinned_cuda_device_ = options.cuda_device;
+    shared_memory_pinned_ = try_pin_classical_host_memory(
+        shared_base_, shared_bytes_, pinned_cuda_device_);
+  }
   last_error_.clear();
 }
 
